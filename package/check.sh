@@ -1,13 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Marco Costa
 # SPDX-License-Identifier: BSD-3-Clause
+# Other boot services can hold opkg's lock while S79tswg runs.
+check_kernel() {
+    grep -Fxq 'Package: kernel' "$1" &&
+    grep -Fxq 'Version: @ABI@' "$1" &&
+    grep -Fxq 'Architecture: @ARCH@' "$1"
+}
 check_board() {
     test "$(cat /tmp/sysinfo/board_name)" = '@BOARD@'
     test "$(cat /etc/glversion)" = '@FIRMWARE@'
     test "$(cat /etc/version.type)" = '@CHANNEL@'
     test "$(cat /etc/version.build)" = '@BUILD@'
     test "$(uname -r)" = '@KERNEL@'
-    opkg status kernel | grep -Fxq 'Version: @ABI@'
-    opkg print-architecture | grep -q '^arch @ARCH@ '
+    check_kernel /usr/lib/opkg/info/kernel.control
     test "$(cat /proc/sys/kernel/modules_disabled)" = 0
     test "$(readlink /usr/sbin/tailscale)" = /usr/sbin/tailscaled
     test -f /usr/sbin/tailscaled && test ! -L /usr/sbin/tailscaled || exit 1

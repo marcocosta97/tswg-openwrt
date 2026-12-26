@@ -17,7 +17,7 @@ main() {
     esac
     test "$#" -le 2 || exit 2
     url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.1/mango-1087-alpha1.run
-    digest=96c320c2f6ec0f56fafe8f8eff751c50ba4d7b338550115e20103a3b2d77f90f
+    digest=b13981c97b496097ac05d15702667fe2d56257e4c09237080b64579c8e0bb125
 
     tmp=$(mktemp -d /tmp/tswg-download.XXXXXX)
     trap 'rm -rf "$tmp"' EXIT

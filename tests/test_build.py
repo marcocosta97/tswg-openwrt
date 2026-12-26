@@ -34,6 +34,19 @@ class BuildTest(unittest.TestCase):
                 self.build(*args, self.root/'failed')
             self.assertFalse((self.root/'failed').exists())
 
+    def test_kernel_metadata(self):
+        g = self.build.__globals__
+        script = g['render']('check.sh') + '\ncheck_kernel "$1"\n'
+        target = g['target']
+        control = self.root / 'kernel.control'
+        for field in (None, 'Package', 'Version', 'Architecture'):
+            fields = {'Package': 'kernel', 'Version': target['abi'], 'Architecture': target['arch']}
+            if field:
+                fields[field] += '-other'
+            control.write_text(''.join(f'{k}: {v}\n' for k, v in fields.items()))
+            result = subprocess.run(['sh', '-s', '--', str(control)], input=script, text=True)
+            self.assertEqual(result.returncode == 0, field is None, field)
+
     def test_layout(self):
         with redirect_stdout(StringIO()):
             for name in ('a', 'b'):
