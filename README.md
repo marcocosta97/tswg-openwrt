@@ -41,9 +41,7 @@ The [install script](install.sh) runs in the router’s built-in `sh`. It verifi
 For alpha 1, run the following command on the router. To build from source, see [Manual build](#manual-build).
 
 ```sh
-script=$(curl -fsSL --proto '=https' --proto-redir '=https' \
-  https://tswg.mcosta.it/install.sh) &&
-  sh -c "$script"
+curl -fsSL https://tswg.mcosta.it/install.sh | sh
 ```
 
 Installation leaves the add-on inactive. With Tailscale still off, enable it on the router and check its status.
