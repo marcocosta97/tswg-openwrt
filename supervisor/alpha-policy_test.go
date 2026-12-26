@@ -119,7 +119,7 @@ func TestMixedTailnet(t *testing.T) {
 	dev := &tswg.Device{PublicKey: s.SelfNode.Key, Peers: []tswg.Peer{{PublicKey: exit.Key, AllowedIPs: exit.AllowedIPs}}}
 	for i := 1; i <= 7; i++ {
 		p := tailcfg.Node{
-			Key: key.NewNode().Public(), StableID: tailcfg.StableNodeID(fmt.Sprintf("host%d", i)), MachineAuthorized: true,
+			Key: key.NewNode().Public(), StableID: tailcfg.StableNodeID(fmt.Sprintf("host%d", i)), MachineAuthorized: true, HomeDERP: 1,
 			Addresses: []netip.Prefix{netip.MustParsePrefix(fmt.Sprintf("100.66.2.%d/32", i)), netip.MustParsePrefix(fmt.Sprintf("fd7a:115c:a1e0:abcd::%d/128", i))},
 		}
 		p.AllowedIPs = p.Addresses
@@ -206,15 +206,27 @@ func TestLivePolicyInputs(t *testing.T) {
 		Addresses: []netip.Prefix{netip.MustParsePrefix("100.66.1.7/32"), netip.MustParsePrefix("fd7a:115c:a1e0::7/128")},
 	}
 	s.Peers = append(s.Peers, other)
+	// No discovery key or relay yet. Tailscale has not added this peer's routes.
+	rules, err := current(t.Context(), c, exitKey, dev)
+	if err != nil || rules == "" || strings.Contains(rules, "100.66.1.7") || strings.Contains(rules, "fd7a:115c:a1e0::7 ") {
+		t.Fatalf("unexpected rules for a peer still signing in: %q, %v", rules, err)
+	}
+	s.Peers[1].DiscoKey = key.NewDisco().Public()
+	check(false, true)
+	s.Peers[1].DiscoKey = key.DiscoPublic{}
+	s.Peers[1].HomeDERP = 1
 	check(false, true) // The exit still owns /0, but the second host is missing.
 	dev.Peers = append(dev.Peers, tswg.Peer{PublicKey: other.Key, AllowedIPs: other.Addresses})
+	s.Peers[1].HomeDERP = 0
+	check(false, true) // Unexpected host routes must still fail closed.
+	s.Peers[1].HomeDERP = 1
 	s.PacketFilterRules = alphaFixture().PacketFilterRules
 	s.PacketFilterRules = append(s.PacketFilterRules, tailcfg.FilterRule{
 		SrcIPs: []string{"100.66.1.7"}, IPProto: []int{6},
 		DstPorts: []tailcfg.NetPortRange{{IP: "*", Ports: tailcfg.PortRange{First: 80, Last: 80}}},
 	})
 	s.Peers[0], s.Peers[1] = s.Peers[1], s.Peers[0]
-	rules, err := current(t.Context(), c, exitKey, dev)
+	rules, err = current(t.Context(), c, exitKey, dev)
 	if err != nil || strings.Count(rules, " dport ") != 3 || !strings.Contains(rules, "ip saddr 100.66.1.7 ip daddr 100.65.2.9 tcp dport 80 ") || strings.Count(rules, " 99 counter accept") != 4 {
 		t.Fatalf("unexpected peer grants %q: %v", rules, err)
 	}

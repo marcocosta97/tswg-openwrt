@@ -218,6 +218,16 @@ func current(ctx context.Context, client *local.Client, peerKey string, dev *tsw
 		if p.StableID != status.ExitNodeStatus.ID && expired(p, now) {
 			continue
 		}
+		// Match Tailscale's routemanager.peerViewOf during incomplete sign-in.
+		// A peer without discovery or a relay must have no host routes.
+		if p.StableID != status.ExitNodeStatus.ID && p.DiscoKey.IsZero() && p.HomeDERP == 0 && !p.IsWireGuardOnly {
+			for _, ip := range p.Addresses {
+				if _, ok := owners[ip]; ok {
+					return "", errors.New("unexpected kernel host route")
+				}
+			}
+			continue
+		}
 		for _, ip := range p.Addresses {
 			if owners[ip] != p.Key {
 				return "", errors.New("kernel peer mismatch")
