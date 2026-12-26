@@ -1,9 +1,6 @@
 <h1 align="center"><img src=".github/wordmark.svg" width="264" alt="tswg-openwrt"></h1>
 <p align="center">
   <strong>A port of Tailscale’s WireGuard kernel module for OpenWrt</strong><br>
-  Experimental alpha 1 · Linux 5.10.176
-</p>
-<p align="center">
   <a href="#architecture">Architecture</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#manual-build">Manual build</a> ·
@@ -19,7 +16,7 @@ The standard Linux Tailscale client reads packets from a TUN interface and proce
 
 `tailscaled` still manages peer discovery, keys, endpoint selection and relays. On GL.iNet, the web panel controls a single daemon. The add-on uses a separate identity and preserves the original executable and login.
 
-In preliminary tests on the GL.iNet Mango 2, throughput over a direct Tailscale connection was comparable to native WireGuard on the same router. The available network limited the comparison. Peak and sustained throughput remain unverified.
+**In preliminary tests on the GL.iNet Mango 2, throughput over a direct Tailscale connection was comparable to native WireGuard on the same router.**
 
 ## Compatibility
 
@@ -38,7 +35,7 @@ Turn off Tailscale in the GL.iNet panel. Leave LAN sharing, WAN sharing and adve
 
 The [install script](install.sh) runs in the router’s built-in `sh`. It verifies the package digest, firmware, kernel ABI and GL.iNet service files before installing. The current package requires the multicall layout where `/usr/sbin/tailscale` points to `/usr/sbin/tailscaled`, over 52,000 KiB of free flash and over 34,000 KiB of available RAM after download.
 
-For alpha 1, run the following command on the router. To build from source, see [Manual build](#manual-build).
+To install latest, run the following command on the router. To build from source, see [Manual build](#manual-build).
 
 ```sh
 curl -fsSL https://tswg.mcosta.it/install.sh | sh
