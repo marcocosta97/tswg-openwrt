@@ -3,13 +3,15 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Run from the pinned Tailscale source root with the matching Go toolchain.
 set -eu
-test "$#" -eq 1 || { echo "Usage: $0 OUTPUT" >&2; exit 2; }
-test ! -e "$1" && test ! -L "$1" || exit 1
-revision=259bf03aa0a55c0e3e05ac722059d8f13ad4566a
+out=${1:?Expected an empty output directory}
+sup=$(cd "$(dirname "$0")/../supervisor" && pwd)
+revision=${TS_REVISION:?}
+: "${GOARCH:?}" "${BASE_SHA256:?}"
 version=$(cat VERSION.txt)
 test "$version" = 1.105.0
 tags=ts_include_cli,ts_omit_acme,ts_omit_drive,ts_omit_webclient,ts_omit_ssh,ts_omit_serve,ts_omit_oauthkey,ts_omit_relayserver,ts_omit_taildrop,ts_omit_systray,ts_omit_clientupdate
-export CGO_ENABLED=0 GOTOOLCHAIN=local GOOS=linux GOARCH=mipsle GOMIPS=softfloat
+export CGO_ENABLED=0 GOTOOLCHAIN=local GOOS=linux
+mkdir "$out"
 # Refuse to attribute a different input tree or toolchain to this revision.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -22,7 +24,9 @@ if command -v sha256sum >/dev/null; then
 else
     hash=$(shasum -a 256 "$tmp/base")
 fi
-test "${hash%% *}" = 90daf1ecc4246dfd35248170455e595a43fbf6ceaba3abd85e64f7eb86547890
+test "${hash%% *}" = "$BASE_SHA256"
 short="$version-tswg.alpha1"
 long="$short-t$(printf '%.11s' "$revision")"
-compile " -X tailscale.com/version.shortStamp=$short -X tailscale.com/version.longStamp=$long -X tailscale.com/version.gitCommitStamp=$revision" "$1"
+compile " -X tailscale.com/version.shortStamp=$short -X tailscale.com/version.longStamp=$long -X tailscale.com/version.gitCommitStamp=$revision" "$out/tswgd"
+go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$out/agent" \
+    "$sup/alpha-policy.go" "$sup/alpha-supervisor_linux.go" "$sup/mango-entry_linux.go"

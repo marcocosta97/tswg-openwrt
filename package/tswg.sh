@@ -3,17 +3,25 @@
 # SPDX-License-Identifier: BSD-3-Clause
 set -eu
 umask 077
-base=/usr/libexec/tswg
-daemon=/usr/sbin/tailscaled
-boot=/etc/rc.d/S79tswg
-fail() { echo "$*" >&2; exit 1; }
 @CHECK@
-mounted() { awk '$5=="/usr/sbin/tailscaled" {seen=1} END{exit !seen}' /proc/self/mountinfo; }
 ours() { mounted && test "$base/agent" -ef "$daemon"; }
 absent() { test ! -e "$1" && test ! -L "$1"; }
-disabled() {
-    test "$(uci -q get tailscale.settings.enabled)" = 0 || fail 'Turn off Tailscale in GL.iNet first'
-    idle
+record_original() {
+    # Only the uncovered executable may become the baseline.
+    test -r /proc/self/mountinfo || fail 'Cannot inspect mounts'
+    if mounted || test "$base/agent" -ef "$daemon"; then fail 'Original daemon is covered'; fi
+    sha256sum "$daemon" > "$base/.original.tmp"
+    version >> "$base/.original.tmp"
+    mv "$base/.original.tmp" "$base/.original"
+}
+verify_original() {
+    if test -f "$base/.original"; then
+        if ! head -n 1 "$base/.original" | sha256sum -c - >/dev/null 2>&1; then
+            echo 'Warning: original tailscaled changed since activation. Check the update before restarting. File left untouched.' >&2
+        else
+            echo 'Original tailscaled SHA-256 verified'
+        fi
+    fi
 }
 check_files() {
     cd "$base"
@@ -22,7 +30,7 @@ check_files() {
 FILES
 }
 release() {
-    for module in tswg libcurve25519_generic; do
+    for module in tswg @RELEASE_MODULES@; do
         if test -f "/var/run/tswg.$module"; then
             if test -d "/sys/module/$module"; then rmmod "$module" || return 1; fi
             rm -f "/var/run/tswg.$module"
@@ -37,20 +45,21 @@ attach() {
     test ! -e /sys/module/tswg
     test ! -L /etc/tswg
     test -d /etc/tswg
-    for key in lan_enabled wan_enabled run_exit_node; do
-        test "$(uci -q get tailscale.settings.$key || echo 0)" = 0 || fail 'Client mode only'
-    done
+    test -f /etc/tswg/@MARKER@ && test ! -L /etc/tswg/@MARKER@ || fail 'Missing identity marker'
     check_files
     idle
     if nft list tables | grep -qw tswg_alpha; then fail 'Stale firewall table'; fi
-    if test ! -d /sys/module/libchacha20poly1305; then
-        insmod /lib/modules/@KERNEL@/libchacha20poly1305.ko
-    fi
+    record_original
     trap 'if ! mounted; then release; fi' EXIT
-    if test ! -d /sys/module/libcurve25519_generic; then
-        insmod /lib/modules/@KERNEL@/libcurve25519-generic.ko
-        touch /var/run/tswg.libcurve25519_generic
-    fi
+    release_modules="@RELEASE_MODULES@"
+    for pair in @CRYPTO_MODULES@; do
+        name=${pair%:*}
+        module=${pair#*:}
+        if test ! -d "/sys/module/$module"; then
+            insmod "/lib/modules/@KERNEL@/$name.ko"
+            case " $release_modules " in *" $module "*) touch "/var/run/tswg.$module" ;; esac
+        fi
+    done
     insmod "$base/tswg.ko"
     touch /var/run/tswg.tswg
     test "$(cat /sys/module/tswg/initstate)" = live
@@ -65,12 +74,14 @@ detach() {
         ours || fail 'Refusing to detach a foreign mount'
         umount "$daemon"
     fi
+    verify_original
     release
 }
 usage() {
     echo 'Usage: tswg status|enable|disable|uninstall'
-    echo 'Turn off Tailscale in GL.iNet before switching. Example: tswg enable'
-    echo 'Then use GL.iNet to sign in and select an exit. Client mode only.'
+    cat <<'HELP'
+@USAGE@
+HELP
 }
 case "${1:-}" in
     -h|--help|help|'') usage; exit 0 ;;
@@ -106,9 +117,10 @@ case "$1" in
             test -f "$base/.installed"
             rm /etc/init.d/tswg /usr/sbin/tswg
             rm "$base/NOTICE" "$base/agent" "$base/tswgd" "$base/tswg.ko" "$base/init" "$base/tswg" "$base/.installed"
+            rm -f "$base/.original" "$base/.original.tmp"
             rmdir "$base"
-            if test "$(ls -A /etc/tswg)" = .alpha-1087; then
-                rm /etc/tswg/.alpha-1087
+            if test ! -L /etc/tswg && test "$(ls -A /etc/tswg)" = @MARKER@; then
+                rm /etc/tswg/@MARKER@
                 rmdir /etc/tswg
             else
                 echo 'Preserved identity in /etc/tswg'

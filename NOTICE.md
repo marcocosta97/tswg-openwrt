@@ -10,9 +10,9 @@ The port adapts [Tailscale's tswg draft](https://github.com/tailscale/tailscale/
 
 The shared `include/uapi/linux/tswg.h` header retains the upstream choice of [GPL version 2](LICENSES/GPL-2.0) with the [Linux syscall exception](LICENSES/Linux-syscall-note) or [BSD 3-Clause](LICENSES/BSD-3-Clause).
 
-Distribute the matching source archive alongside the installer. It contains the patched WireGuard source, Makefile, patches, build and installation scripts and [pinned inputs](kernel/inputs). The Linux and OpenWrt trees, SDK, builder snapshot and GL.iNet configuration package are separate downloads. Their respective terms apply.
+Distribute the matching source archive alongside the installer. It contains the patched WireGuard source, Makefile, patches, build and installation scripts and [platform inputs](kernel/ramips-22.03.4/inputs), [configuration pin](targets/gl-mg1300/1087.json) and [userspace inputs](scripts/inputs). The Linux and OpenWrt trees, SDK, builder snapshot and GL.iNet configuration package are separate downloads. Their respective terms apply.
 
-From the Git checkout used for the build, run `python3 -B scripts/source.py out/inputs/linux.tar.gz out/mango-1087-alpha1-source.tar.gz`. This exports the committed project at HEAD and stages the module under `tswg/` from the verified Linux archive.
+From the Git checkout used for the build, run `python3 -B scripts/source.py gl-mg1300/1087 /path/to/linux.tar.gz out/mango-1087-alpha1-source.tar.gz`. This exports the committed project at HEAD and stages the module under `tswg/` from the verified Linux archive.
 
 The reconstruction targets the external module on firmware 1087. The public kernel tree lacks GL_HW_CHECK and EIP93 options present in the vendor configuration. Keep the stock kernel and use only the verified module for this profile.
 

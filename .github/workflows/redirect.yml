@@ -39,7 +39,10 @@ jobs:
             --max-time 60 "$base/install.sh" -o "$RUNNER_TEMP/installer"
           cmp install.sh "$RUNNER_TEMP/installer"
           grep -Fq "url=$base/" install.sh
-          sh install.sh verify
+          for profile in targets/*/*.json; do
+            id=${profile#targets/}
+            sh install.sh verify --target "${id%.json}"
+          done
           # A re-run of an older release must not roll back the public URL.
           newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             | jq -sr 'add | map(select(.draft == false)) | max_by([.published_at, .id]) | .id')

@@ -4,22 +4,26 @@
 
 set -eu
 
-if [ "$#" -ne 2 ]; then
-    echo "Usage: $0 /path/to/linux-5.10.176 /path/to/new/module-dir" >&2
+if [ "$#" -ne 4 ]; then
+    echo "Usage: $0 VERSION PATCHSET /path/to/linux /path/to/new/module-dir" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")" && pwd)
-source=$(cd "$1" && pwd)
+case "$2" in ''|*[!0-9.]*|.*) exit 2 ;; esac
+patches="$root/patches/$2"
+grep -Fxq -- "$1" "$patches/versions"
+source=$(cd "$3" && pwd)
 version=$(awk '
     /^VERSION = /      { major = $3 }
     /^PATCHLEVEL = /   { minor = $3 }
     /^SUBLEVEL = /     { patch = $3 }
+    /^EXTRAVERSION = ./ {exit 1}
     END { print major "." minor "." patch }
 ' "$source/Makefile")
-test "$version" = 5.10.176
-mkdir "$2"
-cp -R "$source/drivers/net/wireguard/." "$2/"
-cd "$2"
-for patch in "$root"/patches/*.patch; do
+test "$version" = "$1"
+mkdir "$4"
+cp -R "$source/drivers/net/wireguard/." "$4/"
+cd "$4"
+for patch in "$patches"/*.patch; do
     patch -p1 --batch --forward --fuzz=0 < "$patch"
 done

@@ -6,5 +6,39 @@
   "arch": "mipsel_24kc",
   "kernel": "5.10.176",
   "abi": "5.10.176-1-0098f055f625808a4da8751910d9991b",
-  "module_sha256": "bcd0a4bd8b93cad45618d8b2074152bbd90c471873fcec0be47bfc7b25555b93"
+  "module_sha256": "bcd0a4bd8b93cad45618d8b2074152bbd90c471873fcec0be47bfc7b25555b93",
+  "platform": "ramips-22.03.4",
+  "asset": "mango-1087-alpha1",
+  "revision": 1,
+  "config_url": "https://fw.gl-inet.com/releases/v22.03.4/kmod-4.10.0/mg1300/kmod-ikconfig_5.10.176-1_mipsel_24kc.ipk",
+  "config_sha256": "6ead553318d3e1533dd504cbff0e6137cda2c963cf06340138eacac1b58c8a3a",
+  "extracted_sha256": "c18f6fe727df774e8bc214e5a35680773e2a91ea93aed7162d42d6bb2c83d6c6",
+  "flash_kib": 52000,
+  "ram_kib": 34000,
+  "service": "gl-multicall",
+  "start": 79,
+  "marker": ".alpha-1087",
+  "gl_files": {
+    "/usr/bin/gl_tailscale": "9dd24950ab86a7e18c583329071064daeced3a869b07bca048e4bb32794c45b9",
+    "/usr/lib/oui-httpd/rpc/tailscale": "9dc31dc781e5864cc89e3e05181179f17d7d761fade0084e54fa394efde19a4d",
+    "/etc/init.d/tailscale": "ac13b25baf91d87a973d730b39dc2a02d279d16096c952c5841cbfa6980eb2ae"
+  },
+  "crypto": [
+    {
+      "module": "libchacha20poly1305",
+      "sha256": "3900260d8e4a6304f96636c8dd92ad5cbaaf96fe7239e413e12a4272aa2b2638",
+      "unload": false
+    },
+    {
+      "module": "libcurve25519-generic",
+      "sha256": "1f0f781d9e06c8320fb6a0dd9808f870b233fcb6c779ccaad98ac491e1eb7188",
+      "unload": true
+    }
+  ],
+  "depends": [
+    "kmod-udptunnel4",
+    "kmod-udptunnel6",
+    "kmod-crypto-lib-chacha20poly1305",
+    "kmod-crypto-lib-curve25519"
+  ]
 }

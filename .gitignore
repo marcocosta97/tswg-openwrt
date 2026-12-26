@@ -51,3 +51,5 @@ modules.order
 /kernel/System.map
 __pycache__/
 .pytest_cache/
+
+/PROMPT.md

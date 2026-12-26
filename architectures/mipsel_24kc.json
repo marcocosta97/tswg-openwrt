@@ -1,0 +1,12 @@
+{
+  "kernel_arch": "mips",
+  "cross_compile": "mipsel-openwrt-linux-musl-",
+  "goarch": "mipsle",
+  "go_options": {"GOMIPS": "softfloat"},
+  "userspace_abi": "linux-static-softfloat",
+  "base_sha256": "90daf1ecc4246dfd35248170455e595a43fbf6ceaba3abd85e64f7eb86547890",
+  "daemon_sha256": "5e4e195a4bb38e2d3e9bcb8c0325aa5cd6efd485514ab841fb1ba71da26f285f",
+  "agent_sha256": "050951165ce61975b4c3c533cf8ccd9eba2ac903565ed0495bdbaeff74234df4",
+  "notices": "Go-dependencies.txt",
+  "notices_sha256": "638fa88b8c41f48f0f6127336334aea407e6e7c1e24a1f4fba2cff9b2cb39ea8"
+}

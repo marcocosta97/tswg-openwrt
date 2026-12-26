@@ -1,45 +1,38 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Marco Costa
 # SPDX-License-Identifier: BSD-3-Clause
-"""Build the Mango 2 alpha installer from verified local artifacts."""
+"""Build a target installer from verified local artifacts."""
 import argparse
 import gzip
 from hashlib import sha256
 from io import BytesIO
-import json
 from pathlib import Path
 import re
 import tarfile
 
+from profiles import KEYS, ROOT, load_target, validate
 
-ROOT = Path(__file__).resolve().parents[1]
 HERE = ROOT / 'package'
-DAEMON = '5e4e195a4bb38e2d3e9bcb8c0325aa5cd6efd485514ab841fb1ba71da26f285f'
-AGENT = '050951165ce61975b4c3c533cf8ccd9eba2ac903565ed0495bdbaeff74234df4'
+TAG = 'v0.1.0-alpha.1'
 
 
-def load_target():
-    name = 'gl-mg1300/1087'
-    path = ROOT / "targets" / (name + ".json")
-    target = json.loads(path.read_text())
-    model, build = name.split("/")
-    # The profile supplies unquoted shell words in the generated preflight.
-    if (target.keys() != {"board", "firmware", "channel", "build", "arch", "kernel", "abi", "module_sha256"}
-            or not all(isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.,_-]*", v)
-                       for v in target.values())
-            or target["board"] != "glinet," + model or target["build"] != build
-            or not re.fullmatch(r"[a-f0-9]{64}", target["module_sha256"])
-            or target["arch"] != "mipsel_24kc" or not target["abi"].startswith(target["kernel"] + "-")):
-        raise ValueError(f"Inconsistent target profile: {name}")
-    return dict(target, model=model.upper())
+def kernel_deps(t):
+    return ', '.join([f"kernel (= {t['abi']})", *t['depends']])
 
 
-target = load_target()
+def detection(t):
+    return ' '.join(t[k] for k in KEYS)
 
 
-def kernel_deps(abi):
-    return (f"kernel (= {abi}), kmod-udptunnel4, kmod-udptunnel6, "
-            "kmod-crypto-lib-chacha20poly1305, kmod-crypto-lib-curve25519")
+def bootstrap(packages):
+    validate([t for t, _ in packages])
+    rows = []
+    for t, path in packages:
+        if path.name != t['asset'] + '.run':
+            raise ValueError(f"Unexpected package name: {path}")
+        rows.append(f"{t['name']} {path.name} {sha256(path.read_bytes()).hexdigest()} {detection(t)}")
+    return render({}, 'bootstrap.sh', table='\n'.join(sorted(rows)),
+                  base='https://github.com/marcocosta97/tswg-openwrt/releases/download/' + TAG)
 
 
 def archive(destination, entries):
@@ -52,16 +45,16 @@ def archive(destination, entries):
             tar.addfile(entry, BytesIO(body))
 
 
-def package(output, name, names, depends, payload):
+def package(target, output, name, names, depends, payload):
     arch = target['arch']
-    version = '1087-1'
+    version = target['version']
     files = [('usr/libexec/tswg/' + n, 0o644 if n in ('tswg.ko', 'NOTICE') else 0o755, payload[n])
              for n in names]
     control = (
         f"Package: {name}\nVersion: {version}\nArchitecture: {arch}\n"
         "Maintainer: Marco Costa\n"
         f"Installed-Size: {sum(len(body) for _, _, body in files)}\n"
-        "Description: Tailscale kernel support for GL-MG1300 build 1087\n"
+        f"Description: Tailscale kernel support for {target['model']} build {target['build']}\n"
         f"Depends: {depends}\n"
     )
     members = [("debian-binary", 0o644, b"2.0\n")]
@@ -82,41 +75,56 @@ test "$(pwd -P)" != /
     return destination
 
 
-def notices():
+def notices(target):
+    deps = 'LICENSES/' + target['notices']
+    if sha256((ROOT / deps).read_bytes()).hexdigest() != target['notices_sha256']:
+        raise ValueError('Unverified Go notices')
     names = ['LICENSE', 'NOTICE.md', 'LICENSES/BSD-3-Clause', 'LICENSES/GPL-2.0',
              'LICENSES/Linux-COPYING', 'LICENSES/Linux-syscall-note', 'LICENSES/Tailscale-kernel-LICENSE',
-             'LICENSES/Tailscale-BSD-3-Clause', 'LICENSES/Go-dependencies.txt']
+             'LICENSES/Tailscale-BSD-3-Clause', deps]
     return b'\n'.join(name.encode() + b'\n\n' + (ROOT / name).read_bytes() for name in names)
 
 
-def render(name, **fields):
-    text = (HERE / name).read_text().replace('@CHECK@', (HERE / 'check.sh').read_text())
-    for key, value in (target | fields).items():
-        text = text.replace('@' + key.upper() + '@', str(value))
-    return text
+def render(target, name, **fields):
+    text = (HERE / name).read_text()
+    for key, part in [('CHECK', 'check.sh'), ('DETECT', 'detect.sh'),
+                      ('SUMMARY', 'summary.sh'), ('USAGE', 'usage.txt')]:
+        if '@' + key + '@' in text:
+            text = text.replace('@' + key + '@', (HERE / part).read_text().rstrip())
+    if target:
+        pins = dict(target['gl_files'])
+        for mod in target['crypto']:
+            pins[f"/lib/modules/{target['kernel']}/{mod['module']}.ko"] = mod['sha256']
+        fields.update(key=detection(target), pins='\n'.join(f'{v}  {k}' for k, v in pins.items()),
+                      crypto_modules=' '.join(m['module'] + ':' + m['module'].replace('-', '_')
+                                              for m in target['crypto']),
+                      release_modules=' '.join(m['module'].replace('-', '_') for m in
+                                               reversed(target['crypto']) if m['unload']))
+    params = target | fields | {'offset': '@OFFSET@'}
+    return re.sub(r'@([A-Z_]+)@', lambda m: str(params[m[1].lower()]), text)
 
 
 def manifest(files):
     return '\n'.join(f'{sha256(data).hexdigest()}  {name}' for name, data in files.items())
 
 
-def build(module, daemon, agent, out):
+def build(target, module, daemon, agent, out):
     if (sha256(module).hexdigest() != target['module_sha256'] or
-            sha256(daemon).hexdigest() != DAEMON or
-            sha256(agent).hexdigest() != AGENT):
+            sha256(daemon).hexdigest() != target['daemon_sha256'] or
+            sha256(agent).hexdigest() != target['agent_sha256']):
         raise ValueError('Unverified module, daemon or supervisor')
     files = {'tswg.ko': module, 'tswgd': daemon, 'agent': agent,
-             'init': (HERE / 'init.sh').read_bytes(), 'NOTICE': notices()}
-    files['tswg'] = render('tswg.sh', files=manifest(files)).encode()
+             'init': render(target, 'init.sh').encode(), 'NOTICE': notices(target)}
+    files['tswg'] = render(target, 'tswg.sh', files=manifest(files)).encode()
     bundle = out.with_name(out.name + '.run')
     if bundle.exists():
         raise FileExistsError(bundle)
     out.mkdir()
-    kmod = package(out, 'kmod-tswg', ['tswg.ko'], kernel_deps(target['abi']), files)
-    user = package(out, 'tailscale-tswg', ['tswgd', 'agent', 'init', 'tswg', 'NOTICE'],
-                   'kmod-tswg (= 1087-1)', files)
+    kmod = package(target, out, 'kmod-tswg', ['tswg.ko'], kernel_deps(target), files)
+    user = package(target, out, 'tailscale-tswg', ['tswgd', 'agent', 'init', 'tswg', 'NOTICE'],
+                   f"kmod-tswg (= {target['version']})", files)
     archives = {p.name: p.read_bytes() for p in (kmod, user)}
-    script = render('install.sh', kmod=kmod.name, user=user.name, kmod_size=kmod.stat().st_size,
+    script = render(target, 'install.sh', kmod=kmod.name, user=user.name, kmod_size=kmod.stat().st_size,
                     archives=manifest(archives), payload=manifest(files))
     offset = str(len(script.encode()) + 1).ljust(len('@OFFSET@'))
     header = script.replace('@OFFSET@', offset).encode()
@@ -126,11 +134,13 @@ def build(module, daemon, agent, out):
         for data in archives.values():
             stream.write(data)
     print(manifest({bundle.name: bundle.read_bytes()}))
+    return bundle
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('target')
     for key in ['module', 'daemon', 'agent', 'output']:
         parser.add_argument(key, type=Path)
     args = parser.parse_args()
-    build(args.module.read_bytes(), args.daemon.read_bytes(), args.agent.read_bytes(), args.output)
+    build(load_target(args.target), args.module.read_bytes(), args.daemon.read_bytes(), args.agent.read_bytes(), args.output)

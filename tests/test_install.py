@@ -1,0 +1,230 @@
+# SPDX-FileCopyrightText: 2026 Marco Costa
+# SPDX-License-Identifier: BSD-3-Clause
+"""Run generated bundles in sh with an isolated filesystem and fake router tools."""
+from contextlib import redirect_stdout
+from hashlib import sha256
+from io import StringIO
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import build
+
+TOOLS = {
+    'uname': 'echo 5.10.176',
+    'df': 'echo "disk 100000 0 99999"',
+    'uci': '''case "$3" in
+    tailscale.settings.port) cat "$R/port" 2>/dev/null ;;
+    tailscale.settings.state_file) cat "$R/state_file" 2>/dev/null ;;
+    tailscale.settings.enabled) cat "$R/enabled" ;;
+    ts-fix.settings.kill_switch) echo 1 ;;
+    ts-fix.settings.ks_follow_exit_node) echo 0 ;;
+    *) exit 1 ;;
+esac''',
+    'ip': 'test -e "$R/sys/class/net/tailscale0" && echo tswg',
+    'flock': ':', 'nft': 'exit 1', 'pidof': 'exit 1',
+    'timeout': 'shift; exec "$@"',
+    'mount': '''mv "$4" "$R/covered"
+ln "$3" "$4"
+echo "1 2 3 4 $4" >"$R/proc/self/mountinfo"''',
+    'umount': '''mv "$R/covered" "$1"
+: > "$R/proc/self/mountinfo"''',
+    'insmod': '''name=$(basename "$1" .ko | tr - _)
+mkdir "$R/sys/module/$name"
+echo live > "$R/sys/module/$name/initstate"''',
+    'rmmod': 'rm "$R/sys/module/$1/initstate"; rmdir "$R/sys/module/$1"',
+    'opkg': '''test "$1" = --offline-root
+for pkg in "$6" "$7"; do
+    tar -xOf "$pkg" ./data.tar.gz | tar -xz -C "$2"
+done
+if test -e "$R/interrupt"; then echo invalid >> "$2/usr/libexec/tswg/NOTICE"; fi''',
+    'curl': 'while test "$1" != -o; do shift; done; cp "$R/${3##*/}" "$2"',
+}
+
+
+class RouterTest(unittest.TestCase):
+    def put(self, name, contents='', mode=0o644):
+        f = self.root / name
+        f.parent.mkdir(exist_ok=True, parents=True)
+        f.write_text(contents)
+        f.chmod(mode)
+        return f
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.env = dict(os.environ, R=str(self.root), PATH=f"{self.root}/bin:" + os.environ['PATH'])
+        for cmd, body in TOOLS.items():
+            self.put('bin/' + cmd, '#!/bin/sh\nset -eu\n' + body + '\n', 0o755)
+        for d in ['usr/libexec', 'sys/class/net', 'sys/module', 'var/run']:
+            (self.root / d).mkdir(parents=True)
+        t = build.load_target('gl-mg1300/1087')
+        for name, key in [('tmp/sysinfo/board_name', 'board'), ('etc/glversion', 'firmware'),
+                          ('etc/version.type', 'channel'), ('etc/version.build', 'build')]:
+            self.put(name, t[key])
+        self.put('usr/lib/opkg/info/kernel.control',
+                 f"Package: kernel\nArchitecture: {t['arch']}\nVersion: {t['abi']}\n")
+        self.put('usr/lib/opkg/status', 'test')
+        self.put('usr/lib/opkg/info/kernel.list')
+        self.put('proc/self/mountinfo')
+        self.put('proc/meminfo', 'MemAvailable: 99000 kB')
+        self.put('proc/sys/kernel/tainted', '0')
+        self.put('proc/sys/kernel/modules_disabled', '0')
+        self.put('enabled', '0')
+        for name in t['gl_files']:
+            self.put(name[1:])
+            t['gl_files'][name] = sha256(b'').hexdigest()
+        for mod in t['crypto']:
+            self.put('lib/modules/' + t['kernel'] + '/' + mod['module'] + '.ko')
+            mod['sha256'] = sha256(b'').hexdigest()
+        self.put('etc/rc.d/S80tailscale').unlink()
+        (self.root / 'etc/rc.d/S80tailscale').symlink_to('../init.d/tailscale')
+        self.original = self.put('usr/sbin/tailscaled', '#!/bin/sh\necho 1.2.3\n', 0o755)
+        (self.root / 'usr/sbin/tailscale').symlink_to(self.original)
+        self.put('etc/tailscale/tailscaled.state', 'private-original')
+        self.base = self.root / 'usr/libexec/tswg'
+        self.cli = self.root / 'usr/sbin/tswg'
+        for key in ('module', 'daemon', 'agent'):
+            t[key + '_sha256'] = sha256(key.encode()).hexdigest()
+        render = build.render
+
+        def isolated(*args, **kwargs):
+            script = render(*args, **kwargs)
+            return re.sub(r'(?<![\w}])/(?:etc|usr|tmp|lib|var|sys|proc|rom)/',
+                          lambda m: str(self.root) + m[0], script)
+
+        with patch.object(build, 'render', isolated), redirect_stdout(StringIO()):
+            self.pkg = build.build(t, b'module', b'daemon', b'agent', self.root / t['asset'])
+            self.script = self.put('install.sh', build.bootstrap([(t, self.pkg)]))
+
+    def call(self, *args, data=None, ok=True):
+        proc = subprocess.run(['sh', *args], env=self.env, cwd=self.root, input=data,
+                              capture_output=True, start_new_session=True, timeout=15)
+        output = (proc.stdout + proc.stderr).decode()
+        self.assertEqual(proc.returncode == 0, ok, output)
+        self.assertNotIn('private-', output)
+        return output
+
+    def test_summary(self):
+        self.assertIn('Original: Unknown', self.call(self.pkg, 'check'))
+        self.put('rom/usr/sbin/tailscaled', self.original.read_text())
+        self.assertIn('Stock (matches ROM)', self.call(self.script, 'check'))
+        self.original.write_text('#!/bin/sh\necho 1.2.3-tiny.by.admon.12\necho private-token\n')
+        self.put('etc/init.d/ts-fix', '', 0o755)
+        self.put('etc/config/ts-fix', 'private-config')
+        self.put('etc/crontabs/root', '0 3 * * * /sbin/update-tailscale --private-token')
+        out = self.call(self.script, 'check', '-', data=self.pkg.read_bytes())
+        for text in ['Admon: Branded build', 'Original: Unknown', 'gl-tailscale-fix: Present',
+                     'Possible scheduled update', 'Kill switch: On', 'Follow exit node: Off', 'partial']:
+            self.assertIn(text, out)
+        self.assertFalse(self.base.exists())
+        self.assertFalse((self.root / 'etc/tswg').exists())
+
+    def test_confirmation(self):
+        self.assertIn('No controlling terminal', self.call(self.script, 'install', '-',
+                      data=self.pkg.read_bytes(), ok=False))
+        for reply in [b'\n', b'n\n', b'y\n']:
+            pid, fd = pty.fork()
+            if not pid:
+                os.chdir(self.root)
+                os.execve('/bin/sh', ['sh', '-c', 'cat install.sh | sh'], self.env)
+            os.write(fd, reply)
+            output = b''
+            try:
+                while select.select([fd], [], [], 10)[0]:
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                    output += data
+            except OSError:
+                pass  # Linux returns EIO when the last slave closes.
+            finally:
+                os.close(fd)
+                _, status = os.waitpid(pid, 0)
+            self.assertEqual(output.count(b'Continue? [y/N]'), 1, output)
+            self.assertEqual(status == 0, reply == b'y\n', output)
+            self.assertEqual(self.base.exists(), status == 0)
+            self.assertEqual((self.root / 'etc/tswg').exists(), status == 0)
+
+    def test_internal_guards(self):
+        self.put('etc/version.build', '1088')
+        self.assertIn('requires', self.call(self.pkg, 'install', '--yes', ok=False))
+        self.put('etc/version.build', '1087')
+        self.put('enabled', '1')
+        self.assertIn('Turn off', self.call(self.pkg, 'install', '--yes', ok=False))
+        self.put('enabled', '0')
+        self.put('usr/bin/gl_tailscale', 'changed')
+        self.assertIn('Restore', self.call(self.pkg, 'install', '--yes', ok=False))
+        self.put('usr/bin/gl_tailscale')
+        for key in ['port', 'state_file']:
+            arg = self.put(key, 'other')
+            self.assertIn('Restore GL defaults', self.call(self.pkg, 'install', '--yes', ok=False))
+            arg.unlink()
+        bad = self.root / 'broken.run'
+        bad.write_bytes(self.pkg.read_bytes()[:-1])
+        self.call(bad, 'install', '--yes', ok=False)
+        self.put('interrupt')
+        self.call(self.pkg, 'install', '--yes', ok=False)
+        self.assertFalse(self.base.exists())
+        self.assertFalse(self.cli.exists())
+        self.assertFalse(list(self.base.parent.iterdir()))
+        self.assertFalse((self.root / 'etc/tswg').exists())
+
+    def test_restore_guards(self):
+        self.call(self.pkg, 'install', '--yes')
+        self.put('proc/self/mountinfo', f'1 2 3 4 {self.original}\n')
+        self.call(self.cli, 'enable', ok=False)
+        self.assertFalse((self.base / '.original').exists())
+        self.put('proc/self/mountinfo')
+        self.put('usr/libexec/tswg/NOTICE', 'tampered')
+        self.call(self.cli, 'enable', ok=False)
+        self.assertFalse((self.base / '.original').exists())
+        self.call(self.cli, 'uninstall')
+        self.assertFalse((self.root / 'etc/tswg').exists())
+
+    def test_lifecycle(self):
+        self.put('etc/tswg/.alpha-1087')
+        files = [self.put('etc/tswg/tailscaled.state', 'private-alpha'),
+                 self.root / 'etc/tailscale/tailscaled.state',
+                 self.put('etc/config/ts-fix', 'private-config'),
+                 self.put('etc/crontabs/root', '0 2 * * * tailscale update')]
+        before = [f.read_bytes() for f in files]
+        for i in range(2):
+            out = self.call(self.script, 'install', '--yes', '-', data=self.pkg.read_bytes())
+            self.assertIn('Installed inactive', out)
+            self.assertIn('provider=original', self.call(self.cli, 'status'))
+            self.assertIn('boot=off', self.call(self.cli, '--help'))
+            original = self.original.read_bytes()
+            self.call(self.cli, 'enable')
+            baseline = (self.base / '.original').read_text()
+            self.assertIn(sha256(original).hexdigest(), baseline)
+            self.assertIn('1.2.3', baseline)
+            self.call(self.cli, 'attach')
+            self.assertEqual((self.base / '.original').read_text(), baseline)
+            self.assertTrue(self.original.samefile(self.base / 'agent'))
+            self.put('enabled', '1')
+            link = self.put('sys/class/net/tailscale0')
+            self.assertIn('path=kernel', self.call(self.cli, 'status'))
+            self.call(self.cli, 'disable', ok=False)
+            self.put('enabled', '0')
+            link.unlink()
+            self.assertIn('path=stopped', self.call(self.cli, 'status'))
+            if i:
+                original += b'# legitimate update\n'
+                (self.root / 'covered').write_bytes(original)
+            self.assertIn('changed' if i else 'verified', self.call(self.cli, 'disable'))
+            self.assertEqual(self.original.read_bytes(), original)
+            self.assertIn('provider=original\nboot=off', self.call(self.cli, 'status'))
+            self.call(self.cli, 'uninstall')
+            self.assertFalse(self.base.exists())
+            self.assertFalse(self.cli.is_symlink())
+            self.assertEqual(before, [f.read_bytes() for f in files])

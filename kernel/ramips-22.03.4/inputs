@@ -1,5 +1,4 @@
 2c65a93ea22996714d39f05141138736c611c00bd6cc79353dfc88656fff5e3e linux.tar.gz https://codeload.github.com/gregkh/linux/tar.gz/ca9787bdecfa2174b0a169a54916e22b89b0ef5b
 6f1191cd9344064bb560cad791408fe7f15d69abd1e9a3e71783557b782e3f95 ow.tar.gz https://codeload.github.com/openwrt/openwrt/tar.gz/94adc23fa693d1b129ce1718573dfb12594f20f8
 0b9f6241ee11bf65150d2130c2f3d148fb07e9c19cde7d2e4bd59350919b82cd gl.tar.gz https://codeload.github.com/spmadden/gl-infra-builder/tar.gz/466f7262a8f03101663d4ae23474131beae38fc5
-6ead553318d3e1533dd504cbff0e6137cda2c963cf06340138eacac1b58c8a3a ikconfig.ipk https://fw.gl-inet.com/releases/v22.03.4/kmod-4.10.0/mg1300/kmod-ikconfig_5.10.176-1_mipsel_24kc.ipk
 dde91385eb64fbcbb78268b813e6886addd3b6066857aa20637d7196bbad7fa2 sdk.tar.xz https://downloads.openwrt.org/releases/22.03.4/targets/ramips/mt7621/openwrt-sdk-22.03.4-ramips-mt7621_gcc-11.2.0_musl.Linux-x86_64.tar.xz

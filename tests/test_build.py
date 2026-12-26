@@ -6,11 +6,15 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
 import re
-import runpy
+import sys
 import subprocess
 import tarfile
 import tempfile
 import unittest
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from build import build, load_target, render
 
 
 class BuildTest(unittest.TestCase):
@@ -18,39 +22,37 @@ class BuildTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.build = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/build.py'))['build']
+        self.target = load_target('gl-mg1300/1087')
         self.inputs = [b'kernel', bytes(range(256)) * 10, b'agent']
-        g = self.build.__globals__
-        module, daemon, agent = [sha256(v).hexdigest() for v in self.inputs]
-        g['AGENT'] = agent
-        g['target']['module_sha256'] = module
-        g['DAEMON'] = daemon
+        for key, body in zip(('module_sha256', 'daemon_sha256', 'agent_sha256'), self.inputs):
+            self.target[key] = sha256(body).hexdigest()
 
     def test_pins(self):
         for index in range(3):
             args = self.inputs.copy()
             args[index] += b'!'
             with self.assertRaises(ValueError):
-                self.build(*args, self.root/'failed')
+                build(self.target, *args, self.root/'failed')
             self.assertFalse((self.root/'failed').exists())
 
     def test_kernel_metadata(self):
-        g = self.build.__globals__
-        script = g['render']('check.sh') + '\ncheck_kernel "$1"\n'
-        target = g['target']
+        target = self.target
+        script = render(target, 'detect.sh').replace('/usr/lib/opkg/info/kernel.control', '"$control"')
+        script += '\ncontrol=$1\ntest "$(field Package) $(field Version) $(field Architecture)" = "$2"\n'
         control = self.root / 'kernel.control'
         for field in (None, 'Package', 'Version', 'Architecture'):
             fields = {'Package': 'kernel', 'Version': target['abi'], 'Architecture': target['arch']}
             if field:
                 fields[field] += '-other'
             control.write_text(''.join(f'{k}: {v}\n' for k, v in fields.items()))
-            result = subprocess.run(['sh', '-s', '--', str(control)], input=script, text=True)
+            result = subprocess.run(['sh', '-s', '--', str(control),
+                                     f"kernel {target['abi']} {target['arch']}"], input=script, text=True)
             self.assertEqual(result.returncode == 0, field is None, field)
 
     def test_layout(self):
         with redirect_stdout(StringIO()):
             for name in ('a', 'b'):
-                self.build(*self.inputs, self.root/name)
+                build(self.target, *self.inputs, self.root/name)
         bundle = (self.root/'a.run').read_bytes()
         self.assertEqual(bundle, (self.root/'b.run').read_bytes())
         start = int(re.search(rb'\noffset=(\d+)', bundle)[1]) - 1
@@ -67,6 +69,15 @@ class BuildTest(unittest.TestCase):
             start += len(data)
             with tarfile.open(package) as pkg:
                 with tarfile.open(fileobj=BytesIO(pkg.extractfile('./control.tar.gz').read())) as control:
+                    meta = control.extractfile('./control').read().decode()
+                    self.assertIn('Architecture: ' + self.target['arch'], meta)
+                    self.assertIn('Version: ' + self.target['version'], meta)
+                    if package.name.startswith('kmod-'):
+                        self.assertIn('kernel (= ' + self.target['abi'] + ')', meta)
+                        for dep in self.target['depends']:
+                            self.assertIn(dep, meta)
+                    else:
+                        self.assertIn('kmod-tswg (= ' + self.target['version'] + ')', meta)
                     preinst = control.extractfile('./preinst').read()
                     for dest, allowed in [('/', False), ('', False), (str(self.root), True)]:
                         check = subprocess.run(['sh'], input=preinst, env={'IPKG_INSTROOT': dest}, capture_output=True)
