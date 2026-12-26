@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: 2026 Marco Costa
+# SPDX-License-Identifier: BSD-3-Clause
+name: Installer redirect
+on:
+  release:
+    types: [published]
+  workflow_dispatch: {} # Check the existing rule without changing it.
+
+permissions:
+  contents: read
+
+concurrency: installer-redirect-${{ github.event_name }}
+
+jobs:
+  redirect:
+    if: >-
+      github.repository == 'marcocosta97/tswg-openwrt' &&
+      ((github.event_name == 'release' && !github.event.repository.private) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check public installer and package against the release commit
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            --max-time 60 "$base/install.sh" -o "$RUNNER_TEMP/installer"
+          cmp install.sh "$RUNNER_TEMP/installer"
+          grep -Fq "url=$base/" install.sh
+          sh install.sh verify
+          # A re-run of an older release must not roll back the public URL.
+          newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -sr 'add | map(select(.draft == false)) | max_by([.published_at, .id]) | .id')
+          test "$newest" = "$RELEASE_ID"
+
+      - name: Check Cloudflare rule and update only on publication
+        env:
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python3 -B scripts/redirect.py
+
+      - name: Check the public short URL
+        if: github.event_name == 'release'
+        shell: bash
+        run: |
+          for _ in {1..6}; do
+            if curl -fsSL --proto '=https' --proto-redir '=https' --max-time 30 \
+              https://tswg.mcosta.it/install.sh -o "$RUNNER_TEMP/short" &&
+              cmp install.sh "$RUNNER_TEMP/short"; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
