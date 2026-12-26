@@ -15,7 +15,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 HERE = ROOT / 'package'
 DAEMON = '5e4e195a4bb38e2d3e9bcb8c0325aa5cd6efd485514ab841fb1ba71da26f285f'
-AGENT = '5b5b9bf24ef78923d5a0b00908ba77712644ff284c13142f23711fd71a76cc72'
+AGENT = '050951165ce61975b4c3c533cf8ccd9eba2ac903565ed0495bdbaeff74234df4'
 
 
 def load_target():

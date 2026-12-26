@@ -37,9 +37,14 @@ func launch(ctx context.Context) error {
 	if _, err := os.Stat("/sys/module/tswg"); err != nil {
 		return err
 	}
-	for _, name := range []string{"tailscale0", "tailscale0-svc"} {
-		if _, err := os.Stat("/sys/class/net/" + name); !os.IsNotExist(err) {
-			return errors.New("tunnel still present")
+	if _, err := os.Stat("/sys/class/net/tailscale0-svc"); !os.IsNotExist(err) {
+		return errors.New("service tunnel still present")
+	}
+	// A killed daemon loses its service TUN but can leave the kernel link.
+	// NewTailscaleDevice replaces a stale tswg link after the barrier is up.
+	if _, err := os.Stat("/sys/class/net/tailscale0"); !os.IsNotExist(err) {
+		if _, err := os.Stat("/var/run/tswg.tswg"); err != nil || kernelDevice() == nil {
+			return errors.New("unexpected tunnel still present")
 		}
 	}
 	if err := os.Setenv("TS_DEBUG_TSWG", "1"); err != nil {
