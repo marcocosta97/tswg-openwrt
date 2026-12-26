@@ -1,0 +1,110 @@
+SPDX-FileCopyrightText: 2026 Marco Costa
+SPDX-License-Identifier: GPL-2.0-only
+
+--- a/Makefile
++++ b/Makefile
+@@ -1,17 +1,19 @@
++# SPDX-License-Identifier: GPL-2.0-only
++# Modified for tswg by Marco Costa on 2026-12-26.
+ ccflags-y := -D'pr_fmt(fmt)=KBUILD_MODNAME ": " fmt'
+ ccflags-$(CONFIG_WIREGUARD_DEBUG) += -DDEBUG
+-wireguard-y := main.o
+-wireguard-y += noise.o
+-wireguard-y += device.o
+-wireguard-y += peer.o
+-wireguard-y += timers.o
+-wireguard-y += queueing.o
+-wireguard-y += send.o
+-wireguard-y += receive.o
+-wireguard-y += socket.o
+-wireguard-y += peerlookup.o
+-wireguard-y += allowedips.o
+-wireguard-y += ratelimiter.o
+-wireguard-y += cookie.o
+-wireguard-y += netlink.o
+-obj-$(CONFIG_WIREGUARD) := wireguard.o
++tswg-y := main.o
++tswg-y += noise.o
++tswg-y += device.o
++tswg-y += peer.o
++tswg-y += timers.o
++tswg-y += queueing.o
++tswg-y += send.o
++tswg-y += receive.o
++tswg-y += socket.o
++tswg-y += peerlookup.o
++tswg-y += allowedips.o
++tswg-y += ratelimiter.o
++tswg-y += cookie.o
++tswg-y += netlink.o
++obj-m := tswg.o
+--- a/allowedips.c
++++ b/allowedips.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -376,7 +376,8 @@
+ 
+ int __init wg_allowedips_slab_init(void)
+ {
+-	node_cache = KMEM_CACHE(allowedips_node, 0);
++	node_cache = kmem_cache_create("tswg_allowedips_node", sizeof(struct allowedips_node),
++				       __alignof__(struct allowedips_node), 0, NULL);
+ 	return node_cache ? 0 : -ENOMEM;
+ }
+ 
+--- a/main.c
++++ b/main.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -75,4 +75,4 @@
+ MODULE_AUTHOR("Jason A. Donenfeld <Jason@zx2c4.com>");
+ MODULE_VERSION(WIREGUARD_VERSION);
+ MODULE_ALIAS_RTNL_LINK(KBUILD_MODNAME);
+-MODULE_ALIAS_GENL_FAMILY(WG_GENL_NAME);
++MODULE_ALIAS_GENL_FAMILY("tswg");
+--- a/netlink.c
++++ b/netlink.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -620,7 +620,7 @@
+ static struct genl_family genl_family __ro_after_init = {
+ 	.ops = genl_ops,
+ 	.n_ops = ARRAY_SIZE(genl_ops),
+-	.name = WG_GENL_NAME,
++	.name = "tswg",
+ 	.version = WG_GENL_VERSION,
+ 	.maxattr = WGDEVICE_A_MAX,
+ 	.module = THIS_MODULE,
+--- a/peer.c
++++ b/peer.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -230,7 +230,8 @@
+ 
+ int __init wg_peer_init(void)
+ {
+-	peer_cache = KMEM_CACHE(wg_peer, 0);
++	peer_cache = kmem_cache_create("tswg_peer", sizeof(struct wg_peer),
++				       __alignof__(struct wg_peer), 0, NULL);
+ 	return peer_cache ? 0 : -ENOMEM;
+ }
+ 
+--- a/ratelimiter.c
++++ b/ratelimiter.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -161,7 +161,8 @@
+ 	if (++init_refcnt != 1)
+ 		goto out;
+ 
+-	entry_cache = KMEM_CACHE(ratelimiter_entry, 0);
++	entry_cache = kmem_cache_create("tswg_ratelimiter_entry", sizeof(struct ratelimiter_entry),
++				       __alignof__(struct ratelimiter_entry), 0, NULL);
+ 	if (!entry_cache)
+ 		goto err;
+ 

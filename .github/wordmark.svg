@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 62" width="300" height="62" role="img" aria-labelledby="title">
+  <title id="title">tswg-openwrt</title>
+  <style>
+    text { fill: #24354b }
+    tspan { fill: #087f78 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3 }
+      tspan { fill: #49d3bd }
+    }
+  </style>
+  <text x="150" y="43" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="40" letter-spacing="-1.5" font-weight="600"><tspan font-weight="800">tswg</tspan>-openwrt</text>
+</svg>

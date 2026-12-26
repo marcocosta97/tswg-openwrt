@@ -1,0 +1,1074 @@
+SPDX-FileCopyrightText: 2026 Marco Costa
+SPDX-License-Identifier: GPL-2.0-only
+
+--- a/device.c
++++ b/device.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -230,10 +230,11 @@
+ 	rtnl_lock();
+ 	list_del(&wg->device_list);
+ 	rtnl_unlock();
++	cancel_delayed_work_sync(&wg->tswg_socket_reaper);
+ 	mutex_lock(&wg->device_update_lock);
+ 	rcu_assign_pointer(wg->creating_net, NULL);
+ 	wg->incoming_port = 0;
+-	wg_socket_reinit(wg, NULL, NULL);
++	tswg_socket_detach_all_user(wg);
+ 	/* The final references are cleared in the below calls to destroy_workqueue. */
+ 	wg_peer_remove_all(wg);
+ 	destroy_workqueue(wg->handshake_receive_wq);
+@@ -301,6 +302,7 @@
+ 	init_rwsem(&wg->static_identity.lock);
+ 	mutex_init(&wg->socket_update_lock);
+ 	mutex_init(&wg->device_update_lock);
++	tswg_socket_init_reaper(wg);
+ 	wg_allowedips_init(&wg->peer_allowedips);
+ 	wg_cookie_checker_init(&wg->cookie_checker, wg);
+ 	INIT_LIST_HEAD(&wg->peer_list);
+@@ -408,7 +410,7 @@
+ 			netif_carrier_off(wg->dev);
+ 			mutex_lock(&wg->device_update_lock);
+ 			rcu_assign_pointer(wg->creating_net, NULL);
+-			wg_socket_reinit(wg, NULL, NULL);
++			tswg_socket_detach_all_user(wg);
+ 			list_for_each_entry(peer, &wg->peer_list, peer_list)
+ 				wg_socket_clear_peer_endpoint_src(peer);
+ 			mutex_unlock(&wg->device_update_lock);
+--- a/device.h
++++ b/device.h
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -41,6 +41,10 @@
+ 	struct net_device *dev;
+ 	struct crypt_queue encrypt_queue, decrypt_queue, handshake_queue;
+ 	struct sock __rcu *sock4, *sock6;
++	/* A separate reference permits sharing while the interface is down. */
++	struct sock *tswg_user_sock4, *tswg_user_sock6;
++	struct delayed_work tswg_socket_reaper;
++	bool tswg_use_user_sockets;
+ 	struct net __rcu *creating_net;
+ 	struct noise_static_identity static_identity;
+ 	struct workqueue_struct *packet_crypt_wq,*handshake_receive_wq, *handshake_send_wq;
+--- /dev/null
++++ b/include/uapi/linux/tswg.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: ((GPL-2.0 WITH Linux-syscall-note) OR BSD-3-Clause) */
++#ifndef _UAPI_LINUX_TSWG_H
++#define _UAPI_LINUX_TSWG_H
++/* Modified for tswg by Marco Costa on 2026-12-26. */
++#include <linux/wireguard.h>
++
++#define TSWG_GENL_NAME "tswg"
++
++#define WGDEVICE_A_TSWG 64 /* NLA_NESTED, of enum tswgdevice_attribute */
++
++enum tswgdevice_flag {
++	TSWGDEVICE_F_USER_SOCK4 = 1,
++	TSWGDEVICE_F_USER_SOCK6 = 2,
++};
++
++enum tswgdevice_attribute {
++	TSWGDEVICE_A_UNSPEC,
++	TSWGDEVICE_A_SOCK_FD4, /* NLA_S32, bound UDP socket or -1 to detach */
++	TSWGDEVICE_A_SOCK_FD6, /* NLA_S32, as above, with IPV6_V6ONLY */
++	TSWGDEVICE_A_FLAGS, /* NLA_U32 of enum tswgdevice_flag, get only */
++	__TSWGDEVICE_A_LAST
++};
++#define TSWGDEVICE_A_MAX (__TSWGDEVICE_A_LAST - 1)
++
++#define WGPEER_A_TSWG 64 /* NLA_NESTED, of enum tswgpeer_attribute */
++
++enum tswgpeer_flag {
++	TSWGPEER_F_NO_ROAM = 1, /* Userspace controls any configured endpoint. */
++	TSWGPEER_F_HYBRID = 2, /* Reserved: reject and remove the classic peer. */
++};
++
++enum tswgpeer_attribute {
++	TSWGPEER_A_UNSPEC,
++	TSWGPEER_A_FLAGS, /* NLA_U32 of enum tswgpeer_flag; set replaces all */
++	TSWGPEER_A_CLEAR_SESSION, /* NLA_FLAG, forget active sessions */
++	TSWGPEER_A_NEW_PUBLIC_KEY, /* Reserved: reject and remove the old peer. */
++	__TSWGPEER_A_LAST
++};
++#define TSWGPEER_A_MAX (__TSWGPEER_A_LAST - 1)
++
++#define TSWG_CMD_PEER_EVENT 64
++#define TSWG_MCGRP_EVENTS "events"
++
++enum tswgevent_flag {
++	TSWGEVENT_F_SESSION = 1,
++	TSWGEVENT_F_TX = 2,
++	TSWGEVENT_F_RX = 4,
++};
++
++enum tswgevent_attribute {
++	TSWGEVENT_A_UNSPEC,
++	TSWGEVENT_A_IFINDEX, /* NLA_U32 */
++	TSWGEVENT_A_PUBLIC_KEY, /* NLA_BINARY, WG_KEY_LEN */
++	TSWGEVENT_A_FLAGS, /* NLA_U32 of enum tswgevent_flag */
++	__TSWGEVENT_A_LAST
++};
++#define TSWGEVENT_A_MAX (__TSWGEVENT_A_LAST - 1)
++
++#endif /* _UAPI_LINUX_TSWG_H */
+--- a/main.c
++++ b/main.c
+@@ -37,22 +37,22 @@
+ 	if (ret < 0)
+ 		goto err_peer;
+ 
++	ret = wg_genetlink_init();
++	if (ret < 0)
++		goto err_netlink;
++
+ 	ret = wg_device_init();
+ 	if (ret < 0)
+ 		goto err_device;
+-
+-	ret = wg_genetlink_init();
+-	if (ret < 0)
+-		goto err_netlink;
+ 
+ 	pr_info("WireGuard " WIREGUARD_VERSION " loaded. See www.wireguard.com for information.\n");
+ 	pr_info("Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.\n");
+ 
+ 	return 0;
+ 
++err_device:
++	wg_genetlink_uninit();
+ err_netlink:
+-	wg_device_uninit();
+-err_device:
+ 	wg_peer_uninit();
+ err_peer:
+ 	wg_allowedips_slab_uninit();
+@@ -62,8 +62,8 @@
+ 
+ static void __exit mod_exit(void)
+ {
++	wg_device_uninit();
+ 	wg_genetlink_uninit();
+-	wg_device_uninit();
+ 	wg_peer_uninit();
+ 	wg_allowedips_slab_uninit();
+ }
+--- a/netlink.c
++++ b/netlink.c
+@@ -10,7 +10,7 @@
+ #include "queueing.h"
+ #include "messages.h"
+ 
+-#include <uapi/linux/wireguard.h>
++#include "include/uapi/linux/tswg.h"
+ 
+ #include <linux/if.h>
+ #include <net/genetlink.h>
+@@ -18,8 +18,21 @@
+ #include <crypto/algapi.h>
+ 
+ static struct genl_family genl_family;
+-
+-static const struct nla_policy device_policy[WGDEVICE_A_MAX + 1] = {
++enum { TSWG_MCGRP_EVENTS_IDX };
++
++static const struct nla_policy tswg_device_policy[TSWGDEVICE_A_MAX + 1] = {
++	[TSWGDEVICE_A_SOCK_FD4] = NLA_POLICY_MIN(NLA_S32, -1),
++	[TSWGDEVICE_A_SOCK_FD6] = NLA_POLICY_MIN(NLA_S32, -1),
++	[TSWGDEVICE_A_FLAGS] = { .type = NLA_REJECT },
++};
++
++static const struct nla_policy tswg_peer_policy[TSWGPEER_A_MAX + 1] = {
++	[TSWGPEER_A_FLAGS] = { .type = NLA_U32 },
++	[TSWGPEER_A_CLEAR_SESSION] = { .type = NLA_FLAG },
++	[TSWGPEER_A_NEW_PUBLIC_KEY] = NLA_POLICY_EXACT_LEN(NOISE_PUBLIC_KEY_LEN),
++};
++
++static const struct nla_policy device_policy[WGDEVICE_A_TSWG + 1] = {
+ 	[WGDEVICE_A_IFINDEX]		= { .type = NLA_U32 },
+ 	[WGDEVICE_A_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
+ 	[WGDEVICE_A_PRIVATE_KEY]	= NLA_POLICY_EXACT_LEN(NOISE_PUBLIC_KEY_LEN),
+@@ -27,10 +40,11 @@
+ 	[WGDEVICE_A_FLAGS]		= { .type = NLA_U32 },
+ 	[WGDEVICE_A_LISTEN_PORT]	= { .type = NLA_U16 },
+ 	[WGDEVICE_A_FWMARK]		= { .type = NLA_U32 },
+-	[WGDEVICE_A_PEERS]		= { .type = NLA_NESTED }
+-};
+-
+-static const struct nla_policy peer_policy[WGPEER_A_MAX + 1] = {
++	[WGDEVICE_A_PEERS]		= { .type = NLA_NESTED },
++	[WGDEVICE_A_TSWG]		= NLA_POLICY_NESTED(tswg_device_policy)
++};
++
++static const struct nla_policy peer_policy[WGPEER_A_TSWG + 1] = {
+ 	[WGPEER_A_PUBLIC_KEY]				= NLA_POLICY_EXACT_LEN(NOISE_PUBLIC_KEY_LEN),
+ 	[WGPEER_A_PRESHARED_KEY]			= NLA_POLICY_EXACT_LEN(NOISE_SYMMETRIC_KEY_LEN),
+ 	[WGPEER_A_FLAGS]				= { .type = NLA_U32 },
+@@ -40,7 +54,8 @@
+ 	[WGPEER_A_RX_BYTES]				= { .type = NLA_U64 },
+ 	[WGPEER_A_TX_BYTES]				= { .type = NLA_U64 },
+ 	[WGPEER_A_ALLOWEDIPS]				= { .type = NLA_NESTED },
+-	[WGPEER_A_PROTOCOL_VERSION]			= { .type = NLA_U32 }
++	[WGPEER_A_PROTOCOL_VERSION]			= { .type = NLA_U32 },
++	[WGPEER_A_TSWG]					= NLA_POLICY_NESTED(tswg_peer_policy)
+ };
+ 
+ static const struct nla_policy allowedip_policy[WGALLOWEDIP_A_MAX + 1] = {
+@@ -93,6 +108,20 @@
+ 	return 0;
+ }
+ 
++static int get_tswg_flags(struct sk_buff *skb, int type, int attr, u32 flags)
++{
++	struct nlattr *nest = nla_nest_start(skb, type);
++
++	if (!nest)
++		return -EMSGSIZE;
++	if (nla_put_u32(skb, attr, flags)) {
++		nla_nest_cancel(skb, nest);
++		return -EMSGSIZE;
++	}
++	nla_nest_end(skb, nest);
++	return 0;
++}
++
+ struct dump_ctx {
+ 	struct wg_device *wg;
+ 	struct wg_peer *next_peer;
+@@ -142,7 +171,10 @@
+ 				      WGPEER_A_UNSPEC) ||
+ 		    nla_put_u64_64bit(skb, WGPEER_A_RX_BYTES, peer->rx_bytes,
+ 				      WGPEER_A_UNSPEC) ||
+-		    nla_put_u32(skb, WGPEER_A_PROTOCOL_VERSION, 1))
++		    nla_put_u32(skb, WGPEER_A_PROTOCOL_VERSION, 1) ||
++		    get_tswg_flags(skb, WGPEER_A_TSWG, TSWGPEER_A_FLAGS,
++				   READ_ONCE(peer->tswg_no_roam) ?
++				   TSWGPEER_F_NO_ROAM : 0))
+ 			goto err;
+ 
+ 		read_lock_bh(&peer->endpoint_lock);
+@@ -233,7 +265,9 @@
+ 				wg->incoming_port) ||
+ 		    nla_put_u32(skb, WGDEVICE_A_FWMARK, wg->fwmark) ||
+ 		    nla_put_u32(skb, WGDEVICE_A_IFINDEX, wg->dev->ifindex) ||
+-		    nla_put_string(skb, WGDEVICE_A_IFNAME, wg->dev->name))
++		    nla_put_string(skb, WGDEVICE_A_IFNAME, wg->dev->name) ||
++		    get_tswg_flags(skb, WGDEVICE_A_TSWG, TSWGDEVICE_A_FLAGS,
++				   tswg_socket_flags(wg)))
+ 			goto out;
+ 
+ 		down_read(&wg->static_identity.lock);
+@@ -317,6 +351,8 @@
+ 
+ 	if (wg->incoming_port == port)
+ 		return 0;
++	if (tswg_socket_has_user(wg))
++		return -EBUSY;
+ 	list_for_each_entry(peer, &wg->peer_list, peer_list)
+ 		wg_socket_clear_peer_endpoint_src(peer);
+ 	if (!netif_running(wg->dev)) {
+@@ -354,11 +390,13 @@
+ 	return ret;
+ }
+ 
+-static int set_peer(struct wg_device *wg, struct nlattr **attrs)
++static int set_peer(struct wg_device *wg, struct nlattr **attrs,
++		    struct netlink_ext_ack *extack)
+ {
+ 	u8 *public_key = NULL, *preshared_key = NULL;
++	struct nlattr *tswg[TSWGPEER_A_MAX + 1] = {};
+ 	struct wg_peer *peer = NULL;
+-	u32 flags = 0;
++	u32 flags = 0, tswg_flags = 0;
+ 	int ret;
+ 
+ 	ret = -EINVAL;
+@@ -383,8 +421,31 @@
+ 			goto out;
+ 	}
+ 
+-	peer = wg_pubkey_hashtable_lookup(wg->peer_hashtable,
+-					  nla_data(attrs[WGPEER_A_PUBLIC_KEY]));
++	if (attrs[WGPEER_A_TSWG]) {
++		ret = nla_parse_nested(tswg, TSWGPEER_A_MAX, attrs[WGPEER_A_TSWG],
++				       tswg_peer_policy, extack);
++		if (ret < 0)
++			goto out;
++		if (tswg[TSWGPEER_A_FLAGS])
++			tswg_flags = nla_get_u32(tswg[TSWGPEER_A_FLAGS]);
++	}
++
++	peer = wg_pubkey_hashtable_lookup(wg->peer_hashtable, public_key);
++	if ((tswg_flags & TSWGPEER_F_HYBRID) ||
++	    tswg[TSWGPEER_A_NEW_PUBLIC_KEY]) {
++		/* Retire the old peer before rejecting an unsupported transition. */
++		wg_peer_remove(peer);
++		if (tswg_flags & TSWGPEER_F_HYBRID)
++			NL_SET_ERR_MSG(extack, "hybrid handshakes are unsupported");
++		else
++			NL_SET_ERR_MSG(extack, "atomic key rotation is unsupported");
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	ret = -EOPNOTSUPP;
++	if (tswg_flags & ~TSWGPEER_F_NO_ROAM)
++		goto out;
++
+ 	ret = 0;
+ 	if (!peer) { /* Peer doesn't exist yet. Add a new one. */
+ 		if (flags & (WGPEER_F_REMOVE_ME | WGPEER_F_UPDATE_ONLY))
+@@ -426,6 +487,9 @@
+ 		goto out;
+ 	}
+ 
++	if (tswg[TSWGPEER_A_FLAGS])
++		tswg_socket_set_no_roam(peer, tswg_flags & TSWGPEER_F_NO_ROAM);
++
+ 	if (preshared_key) {
+ 		down_write(&peer->handshake.lock);
+ 		memcpy(&peer->handshake.preshared_key, preshared_key,
+@@ -466,6 +530,9 @@
+ 		}
+ 	}
+ 
++	if (tswg[TSWGPEER_A_CLEAR_SESSION])
++		tswg_peer_clear_session(peer);
++
+ 	if (attrs[WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL]) {
+ 		const u16 persistent_keepalive_interval = nla_get_u16(
+ 				attrs[WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL]);
+@@ -490,6 +557,35 @@
+ 	return ret;
+ }
+ 
++static int set_tswg_device(struct wg_device *wg, struct nlattr *attr,
++			   struct netlink_ext_ack *extack)
++{
++	struct nlattr *tb[TSWGDEVICE_A_MAX + 1];
++	int ret;
++
++	ret = nla_parse_nested(tb, TSWGDEVICE_A_MAX, attr,
++			       tswg_device_policy, extack);
++	if (ret < 0)
++		return ret;
++
++	if (tb[TSWGDEVICE_A_SOCK_FD6] && !IS_ENABLED(CONFIG_IPV6)) {
++		NL_SET_ERR_MSG(extack, "IPv6 is not supported");
++		return -EAFNOSUPPORT;
++	}
++	if (tb[TSWGDEVICE_A_SOCK_FD4]) {
++		ret = tswg_socket_set_user(wg, AF_INET,
++					   nla_get_s32(tb[TSWGDEVICE_A_SOCK_FD4]),
++					   extack);
++		if (ret)
++			return ret;
++	}
++	if (tb[TSWGDEVICE_A_SOCK_FD6])
++		return tswg_socket_set_user(wg, AF_INET6,
++					    nla_get_s32(tb[TSWGDEVICE_A_SOCK_FD6]),
++					    extack);
++	return 0;
++}
++
+ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
+ {
+ 	struct wg_device *wg = lookup_interface(info->attrs, skb);
+@@ -510,7 +606,8 @@
+ 	if (flags & ~__WGDEVICE_F_ALL)
+ 		goto out;
+ 
+-	if (info->attrs[WGDEVICE_A_LISTEN_PORT] || info->attrs[WGDEVICE_A_FWMARK]) {
++	if (info->attrs[WGDEVICE_A_LISTEN_PORT] || info->attrs[WGDEVICE_A_FWMARK] ||
++	    info->attrs[WGDEVICE_A_TSWG]) {
+ 		struct net *net;
+ 		rcu_read_lock();
+ 		net = rcu_dereference(wg->creating_net);
+@@ -533,6 +630,12 @@
+ 	if (info->attrs[WGDEVICE_A_LISTEN_PORT]) {
+ 		ret = set_port(wg,
+ 			nla_get_u16(info->attrs[WGDEVICE_A_LISTEN_PORT]));
++		if (ret)
++			goto out;
++	}
++
++	if (info->attrs[WGDEVICE_A_TSWG]) {
++		ret = set_tswg_device(wg, info->attrs[WGDEVICE_A_TSWG], info->extack);
+ 		if (ret)
+ 			goto out;
+ 	}
+@@ -577,15 +680,15 @@
+ skip_set_private_key:
+ 
+ 	if (info->attrs[WGDEVICE_A_PEERS]) {
+-		struct nlattr *attr, *peer[WGPEER_A_MAX + 1];
++		struct nlattr *attr, *peer[WGPEER_A_TSWG + 1];
+ 		int rem;
+ 
+ 		nla_for_each_nested(attr, info->attrs[WGDEVICE_A_PEERS], rem) {
+-			ret = nla_parse_nested(peer, WGPEER_A_MAX, attr,
+-					       peer_policy, NULL);
++			ret = nla_parse_nested(peer, WGPEER_A_TSWG, attr,
++					       peer_policy, info->extack);
+ 			if (ret < 0)
+ 				goto out;
+-			ret = set_peer(wg, peer);
++			ret = set_peer(wg, peer, info->extack);
+ 			if (ret < 0)
+ 				goto out;
+ 		}
+@@ -602,6 +705,38 @@
+ 				 nla_len(info->attrs[WGDEVICE_A_PRIVATE_KEY]));
+ 	return ret;
+ }
++
++/* 5.10 cannot restrict membership in a per-family multicast group. */
++void tswg_notify_peer(struct wg_peer *peer, u32 flags)
++{
++	struct net_device *dev = peer->device->dev;
++	struct net *net = dev_net(dev);
++	struct sk_buff *skb;
++	void *hdr;
++
++	if (!genl_has_listeners(&genl_family, net, TSWG_MCGRP_EVENTS_IDX))
++		return;
++	skb = genlmsg_new(nla_total_size(sizeof(u32)) * 2 +
++			  nla_total_size(NOISE_PUBLIC_KEY_LEN), GFP_ATOMIC);
++	if (!skb)
++		return;
++	hdr = genlmsg_put(skb, 0, 0, &genl_family, 0, TSWG_CMD_PEER_EVENT);
++	if (!hdr ||
++	    nla_put_u32(skb, TSWGEVENT_A_IFINDEX, dev->ifindex) ||
++	    nla_put(skb, TSWGEVENT_A_PUBLIC_KEY, NOISE_PUBLIC_KEY_LEN,
++		    peer->handshake.remote_static) ||
++	    nla_put_u32(skb, TSWGEVENT_A_FLAGS, flags)) {
++		nlmsg_free(skb);
++		return;
++	}
++	genlmsg_end(skb, hdr);
++	genlmsg_multicast_netns(&genl_family, net, skb, 0,
++				TSWG_MCGRP_EVENTS_IDX, GFP_ATOMIC);
++}
++
++static const struct genl_multicast_group genl_mcgrps[] = {
++	[TSWG_MCGRP_EVENTS_IDX] = { .name = TSWG_MCGRP_EVENTS },
++};
+ 
+ static const struct genl_ops genl_ops[] = {
+ 	{
+@@ -620,9 +755,11 @@
+ static struct genl_family genl_family __ro_after_init = {
+ 	.ops = genl_ops,
+ 	.n_ops = ARRAY_SIZE(genl_ops),
+-	.name = "tswg",
++	.name = TSWG_GENL_NAME,
+ 	.version = WG_GENL_VERSION,
+-	.maxattr = WGDEVICE_A_MAX,
++	.maxattr = WGDEVICE_A_TSWG,
++	.mcgrps = genl_mcgrps,
++	.n_mcgrps = ARRAY_SIZE(genl_mcgrps),
+ 	.module = THIS_MODULE,
+ 	.policy = device_policy,
+ 	.netnsok = true
+@@ -633,7 +770,7 @@
+ 	return genl_register_family(&genl_family);
+ }
+ 
+-void __exit wg_genetlink_uninit(void)
++void wg_genetlink_uninit(void)
+ {
+ 	genl_unregister_family(&genl_family);
+ }
+--- a/noise.c
++++ b/noise.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -92,6 +92,20 @@
+ 			handshake->entry.peer->device->index_hashtable,
+ 			&handshake->entry);
+ 	handshake_zero(handshake);
++	up_write(&handshake->lock);
++}
++
++void tswg_peer_clear_session(struct wg_peer *peer)
++{
++	struct noise_handshake *handshake = &peer->handshake;
++
++	lockdep_assert_held(&peer->device->device_update_lock);
++	del_timer(&peer->timer_zero_key_material);
++	down_write(&handshake->lock);
++	wg_index_hashtable_remove(peer->device->index_hashtable, &handshake->entry);
++	handshake_zero(handshake);
++	wg_noise_keypairs_clear(&peer->keypairs);
++	wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
+ 	up_write(&handshake->lock);
+ }
+ 
+@@ -787,7 +801,7 @@
+ 	/* It's important to check that the state is still the same, while we
+ 	 * have an exclusive lock.
+ 	 */
+-	if (handshake->state != state) {
++	if (handshake->state != state || handshake->entry.index != src->receiver_index) {
+ 		up_write(&handshake->lock);
+ 		goto fail;
+ 	}
+--- a/peer.c
++++ b/peer.c
+@@ -37,6 +37,7 @@
+ 		goto err;
+ 
+ 	peer->device = wg;
++	peer->tswg_last_rx = peer->tswg_last_tx = jiffies - 2 * HZ;
+ 	wg_noise_handshake_init(&peer->handshake, &wg->static_identity,
+ 				public_key, preshared_key, peer);
+ 	peer->internal_id = atomic64_inc_return(&peer_counter);
+--- a/peer.h
++++ b/peer.h
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -14,6 +14,7 @@
+ #include <linux/netfilter.h>
+ #include <linux/spinlock.h>
+ #include <linux/kref.h>
++#include <linux/jiffies.h>
+ #include <net/dst_cache.h>
+ 
+ struct wg_device;
+@@ -64,6 +65,8 @@
+ 	u64 internal_id;
+ 	struct napi_struct napi;
+ 	bool is_dead;
++	bool tswg_no_roam;
++	unsigned long tswg_last_rx, tswg_last_tx;
+ };
+ 
+ struct wg_peer *wg_peer_create(struct wg_device *wg,
+@@ -80,6 +83,19 @@
+ void wg_peer_remove(struct wg_peer *peer);
+ void wg_peer_remove_all(struct wg_device *wg);
+ 
++void tswg_peer_clear_session(struct wg_peer *peer);
++void tswg_notify_peer(struct wg_peer *peer, u32 flags);
++
++static inline void tswg_note_activity(struct wg_peer *peer, unsigned long *last,
++                                      u32 flags)
++{
++	unsigned long now = jiffies, previous = READ_ONCE(*last);
++
++	if (time_after_eq(now, previous + 2 * HZ) &&
++	    cmpxchg(last, previous, now) == previous)
++		tswg_notify_peer(peer, flags);
++}
++
+ int wg_peer_init(void);
+ void wg_peer_uninit(void);
+ 
+--- a/receive.c
++++ b/receive.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -6,6 +6,7 @@
+ #include "queueing.h"
+ #include "device.h"
+ #include "peer.h"
++#include "include/uapi/linux/tswg.h"
+ #include "timers.h"
+ #include "messages.h"
+ #include "cookie.h"
+@@ -28,6 +29,7 @@
+ 	peer->rx_bytes += len;
+ 	u64_stats_update_end(&tstats->syncp);
+ 	put_cpu_ptr(tstats);
++	tswg_note_activity(peer, &peer->tswg_last_rx, TSWGEVENT_F_RX);
+ }
+ 
+ #define SKB_TYPE_LE32(skb) (((struct message_header *)(skb)->data)->type)
+@@ -347,7 +349,7 @@
+ 	unsigned int len, len_before_trim;
+ 	struct wg_peer *routed_peer;
+ 
+-	wg_socket_set_peer_endpoint(peer, endpoint);
++	tswg_socket_update_endpoint(peer, endpoint);
+ 
+ 	if (unlikely(wg_noise_received_with_keypair(&peer->keypairs,
+ 						    PACKET_CB(skb)->keypair))) {
+--- a/send.c
++++ b/send.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -253,8 +253,9 @@
+ 			data_sent = true;
+ 	}
+ 
+-	if (likely(data_sent))
++	if (likely(data_sent)) {
+ 		wg_timers_data_sent(peer);
++	}
+ 
+ 	keep_key_fresh(peer);
+ }
+--- a/socket.c
++++ b/socket.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -8,6 +8,8 @@
+ #include "socket.h"
+ #include "queueing.h"
+ #include "messages.h"
++
++#include "include/uapi/linux/tswg.h"
+ 
+ #include <linux/ctype.h>
+ #include <linux/net.h>
+@@ -16,6 +18,12 @@
+ #include <linux/inetdevice.h>
+ #include <net/udp_tunnel.h>
+ #include <net/ipv6.h>
++
++static bool tswg_user_socket_usable(struct wg_device *wg, struct sock *sk)
++{
++	return sk && !sock_flag(sk, SOCK_DEAD) &&
++	       net_eq(sock_net(sk), dev_net(wg->dev));
++}
+ 
+ static int send4(struct wg_device *wg, struct sk_buff *skb,
+ 		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache)
+@@ -38,7 +46,8 @@
+ 	rcu_read_lock_bh();
+ 	sock = rcu_dereference_bh(wg->sock4);
+ 
+-	if (unlikely(!sock)) {
++	if (unlikely(!sock || (!sock->sk_kern_sock &&
++			       !tswg_user_socket_usable(wg, sock)))) {
+ 		ret = -ENONET;
+ 		goto err;
+ 	}
+@@ -118,7 +127,8 @@
+ 	rcu_read_lock_bh();
+ 	sock = rcu_dereference_bh(wg->sock6);
+ 
+-	if (unlikely(!sock)) {
++	if (unlikely(!sock || (!sock->sk_kern_sock &&
++			       !tswg_user_socket_usable(wg, sock)))) {
+ 		ret = -ENONET;
+ 		goto err;
+ 	}
+@@ -182,6 +192,8 @@
+ 	if (likely(!ret))
+ 		peer->tx_bytes += skb_len;
+ 	read_unlock_bh(&peer->endpoint_lock);
++	if (likely(!ret))
++		tswg_note_activity(peer, &peer->tswg_last_tx, TSWGEVENT_F_TX);
+ 
+ 	return ret;
+ }
+@@ -270,17 +282,9 @@
+ 	       unlikely(!a->addr.sa_family && !b->addr.sa_family);
+ }
+ 
+-void wg_socket_set_peer_endpoint(struct wg_peer *peer,
+-				 const struct endpoint *endpoint)
+-{
+-	/* First we check unlocked, in order to optimize, since it's pretty rare
+-	 * that an endpoint will change. If we happen to be mid-write, and two
+-	 * CPUs wind up writing the same thing or something slightly different,
+-	 * it doesn't really matter much either.
+-	 */
+-	if (endpoint_eq(endpoint, &peer->endpoint))
+-		return;
+-	write_lock_bh(&peer->endpoint_lock);
++static void set_peer_endpoint_locked(struct wg_peer *peer,
++				     const struct endpoint *endpoint)
++{
+ 	if (endpoint->addr.sa_family == AF_INET) {
+ 		peer->endpoint.addr4 = endpoint->addr4;
+ 		peer->endpoint.src4 = endpoint->src4;
+@@ -289,10 +293,37 @@
+ 		peer->endpoint.addr6 = endpoint->addr6;
+ 		peer->endpoint.src6 = endpoint->src6;
+ 	} else {
+-		goto out;
++		return;
+ 	}
+ 	dst_cache_reset(&peer->endpoint_cache);
+-out:
++}
++
++void wg_socket_set_peer_endpoint(struct wg_peer *peer,
++				 const struct endpoint *endpoint)
++{
++	write_lock_bh(&peer->endpoint_lock);
++	if (!endpoint_eq(endpoint, &peer->endpoint))
++		set_peer_endpoint_locked(peer, endpoint);
++	write_unlock_bh(&peer->endpoint_lock);
++}
++
++void tswg_socket_set_no_roam(struct wg_peer *peer, bool no_roam)
++{
++	write_lock_bh(&peer->endpoint_lock);
++	WRITE_ONCE(peer->tswg_no_roam, no_roam);
++	write_unlock_bh(&peer->endpoint_lock);
++}
++
++void tswg_socket_update_endpoint(struct wg_peer *peer,
++				 const struct endpoint *endpoint)
++{
++	/* Retain WireGuard's common fast path. Recheck pinning under the lock. */
++	if ((READ_ONCE(peer->tswg_no_roam) && READ_ONCE(peer->endpoint.addr.sa_family)) ||
++	    endpoint_eq(endpoint, &peer->endpoint))
++		return;
++	write_lock_bh(&peer->endpoint_lock);
++	if (!peer->tswg_no_roam || !peer->endpoint.addr.sa_family)
++		set_peer_endpoint_locked(peer, endpoint);
+ 	write_unlock_bh(&peer->endpoint_lock);
+ }
+ 
+@@ -302,7 +333,7 @@
+ 	struct endpoint endpoint;
+ 
+ 	if (!wg_socket_endpoint_from_skb(&endpoint, skb))
+-		wg_socket_set_peer_endpoint(peer, &endpoint);
++		tswg_socket_update_endpoint(peer, &endpoint);
+ }
+ 
+ void wg_socket_clear_peer_endpoint_src(struct wg_peer *peer)
+@@ -313,19 +344,46 @@
+ 	write_unlock_bh(&peer->endpoint_lock);
+ }
+ 
++static bool tswg_is_wg_message(struct sk_buff *skb)
++{
++	u8 buf[4];
++	const u8 *type;
++
++	type = skb_header_pointer(skb, skb_transport_offset(skb) + sizeof(struct udphdr),
++				  sizeof(buf), buf);
++	/* Consume hybrid retry types too, even though this lab module does not
++	 * implement hybrid handshakes. Native WireGuard rejects them.
++	 */
++	return type && type[0] >= MESSAGE_HANDSHAKE_INITIATION &&
++	       type[0] <= MESSAGE_DATA && !type[1] && !type[2] &&
++	       (!type[3] || (type[3] == 0x80 && type[0] <= MESSAGE_HANDSHAKE_RESPONSE));
++}
++
+ static int wg_receive(struct sock *sk, struct sk_buff *skb)
+ {
+ 	struct wg_device *wg;
+ 
+ 	if (unlikely(!sk))
+ 		goto err;
+-	wg = sk->sk_user_data;
++	if (!sk->sk_kern_sock && unlikely(skb_is_gso(skb)))
++		goto err;
++	if (!sk->sk_kern_sock && !tswg_is_wg_message(skb))
++		return 1;
++	rcu_read_lock();
++	wg = rcu_dereference_sk_user_data(sk);
+ 	if (unlikely(!wg))
+-		goto err;
++		goto err_unlock;
++	if (!sk->sk_kern_sock &&
++	    (!tswg_user_socket_usable(wg, sk) || !netif_running(wg->dev) ||
++	     (rcu_access_pointer(wg->sock4) != sk && rcu_access_pointer(wg->sock6) != sk)))
++		goto err_unlock;
+ 	skb_mark_not_on_list(skb);
+ 	wg_packet_receive(wg, skb);
++	rcu_read_unlock();
+ 	return 0;
+ 
++err_unlock:
++	rcu_read_unlock();
+ err:
+ 	kfree_skb(skb);
+ 	return 0;
+@@ -335,6 +393,10 @@
+ {
+ 	if (unlikely(!sock))
+ 		return;
++	if (!sock->sk_kern_sock) {
++		sock_put(sock);
++		return;
++	}
+ 	sk_clear_memalloc(sock);
+ 	udp_tunnel_sock_release(sock->sk_socket);
+ }
+@@ -373,6 +435,25 @@
+ 	};
+ #endif
+ 
++	lockdep_assert_held(&wg->device_update_lock);
++	if (wg->tswg_use_user_sockets) {
++		struct wg_peer *peer;
++		struct sock *s4 = wg->tswg_user_sock4, *s6 = wg->tswg_user_sock6;
++
++		if (!tswg_user_socket_usable(wg, s4))
++			s4 = NULL;
++		if (!tswg_user_socket_usable(wg, s6))
++			s6 = NULL;
++		if (s4)
++			sock_hold(s4);
++		if (s6)
++			sock_hold(s6);
++		wg_socket_reinit(wg, s4, s6);
++		list_for_each_entry(peer, &wg->peer_list, peer_list)
++			wg_socket_clear_peer_endpoint_src(peer);
++		return s4 || s6 ? 0 : -ENONET;
++	}
++
+ 	rcu_read_lock();
+ 	net = rcu_dereference(wg->creating_net);
+ 	net = net ? maybe_get_net(net) : NULL;
+@@ -430,8 +511,197 @@
+ 	rcu_assign_pointer(wg->sock6, new6);
+ 	if (new4)
+ 		wg->incoming_port = ntohs(inet_sk(new4)->inet_sport);
++	else if (new6)
++		wg->incoming_port = ntohs(inet_sk(new6)->inet_sport);
+ 	mutex_unlock(&wg->socket_update_lock);
+ 	synchronize_net();
+ 	sock_free(old4);
+ 	sock_free(old6);
+ }
++
++static void tswg_release_user_socket(struct wg_device *wg, struct sock *sk)
++{
++	struct udp_sock *up;
++
++	if (!sk)
++		return;
++
++	up = udp_sk(sk);
++	lock_sock(sk);
++	if (READ_ONCE(up->encap_rcv) == wg_receive) {
++		WRITE_ONCE(up->encap_type, 0);
++		WRITE_ONCE(up->encap_rcv, NULL);
++	}
++	/* A receive that fetched our callback must finish before another user
++	 * can install a differently typed sk_user_data on this socket.
++	 */
++	synchronize_net();
++	write_lock_bh(&sk->sk_callback_lock);
++	if (sk->sk_user_data == wg)
++		rcu_assign_sk_user_data(sk, NULL);
++	write_unlock_bh(&sk->sk_callback_lock);
++	inet_dec_convert_csum(sk);
++	release_sock(sk);
++
++	/* UDP owns the encap static-key reference until it destroys the socket. */
++	sock_put(sk);
++}
++
++static void tswg_reap_user_sockets(struct work_struct *work)
++{
++	struct wg_device *wg = container_of(to_delayed_work(work), struct wg_device,
++					    tswg_socket_reaper);
++	struct sock *old4 = NULL, *old6 = NULL;
++
++	mutex_lock(&wg->device_update_lock);
++	if (!tswg_user_socket_usable(wg, wg->tswg_user_sock4)) {
++		old4 = wg->tswg_user_sock4;
++		wg->tswg_user_sock4 = NULL;
++	}
++	if (!tswg_user_socket_usable(wg, wg->tswg_user_sock6)) {
++		old6 = wg->tswg_user_sock6;
++		wg->tswg_user_sock6 = NULL;
++	}
++	if ((old4 || old6) && netif_running(wg->dev))
++		wg_socket_init(wg, wg->incoming_port);
++	tswg_release_user_socket(wg, old4);
++	tswg_release_user_socket(wg, old6);
++	if (wg->tswg_user_sock4 || wg->tswg_user_sock6)
++		schedule_delayed_work(&wg->tswg_socket_reaper, HZ);
++	mutex_unlock(&wg->device_update_lock);
++}
++
++void tswg_socket_init_reaper(struct wg_device *wg)
++{
++	/* 5.10's encap_destroy callback lacks an RCU lifetime guarantee. */
++	INIT_DELAYED_WORK(&wg->tswg_socket_reaper, tswg_reap_user_sockets);
++}
++
++static int tswg_attach_user_socket(struct wg_device *wg, struct socket *sock,
++				   int family, struct netlink_ext_ack *extack)
++{
++	struct sock *sk = sock->sk;
++	struct udp_sock *up = udp_sk(sk);
++	int ret = -EINVAL;
++
++	if (!sk)
++		return -ENOTSOCK;
++	lock_sock(sk);
++	if (sk->sk_type != SOCK_DGRAM || sk->sk_protocol != IPPROTO_UDP ||
++	    sk->sk_family != family || (family == AF_INET6 && !sk->sk_ipv6only)) {
++		NL_SET_ERR_MSG(extack, "expected an IPv4 or IPv6-only UDP socket");
++		goto out;
++	}
++	if (!net_eq(sock_net(sk), dev_net(wg->dev)) ||
++	    sock_net(sk) != rcu_access_pointer(wg->creating_net)) {
++		ret = -EXDEV;
++		NL_SET_ERR_MSG(extack, "socket and interface must share a network namespace");
++		goto out;
++	}
++	if (!inet_sk(sk)->inet_sport || inet_sk(sk)->inet_dport || sk->sk_bound_dev_if ||
++	    (family == AF_INET && inet_sk(sk)->inet_rcv_saddr)) {
++		NL_SET_ERR_MSG(extack, "expected a bound, unconnected wildcard UDP socket");
++		goto out;
++	}
++#if IS_ENABLED(CONFIG_IPV6)
++	if (family == AF_INET6 && !ipv6_addr_any(&sk->sk_v6_rcv_saddr)) {
++		NL_SET_ERR_MSG(extack, "expected a bound, unconnected wildcard UDP socket");
++		goto out;
++	}
++#endif
++	if (up->gro_enabled || up->accept_udp_l4) {
++		ret = -EOPNOTSUPP;
++		NL_SET_ERR_MSG(extack, "disable UDP_GRO before attaching this socket");
++		goto out;
++	}
++	write_lock_bh(&sk->sk_callback_lock);
++	if (sk->sk_user_data || up->encap_type || up->encap_rcv || up->encap_destroy) {
++		write_unlock_bh(&sk->sk_callback_lock);
++		ret = -EBUSY;
++		NL_SET_ERR_MSG(extack, "socket is already in use by a tunnel or BPF");
++		goto out;
++	}
++	rcu_assign_sk_user_data(sk, wg);
++	write_unlock_bh(&sk->sk_callback_lock);
++	inet_inc_convert_csum(sk);
++	udp_tunnel_encap_enable(sock);
++	WRITE_ONCE(up->encap_rcv, wg_receive);
++	WRITE_ONCE(up->encap_type, 1);
++	sock_hold(sk);
++	ret = 0;
++out:
++	release_sock(sk);
++	return ret;
++}
++
++int tswg_socket_set_user(struct wg_device *wg, int family, int fd,
++			 struct netlink_ext_ack *extack)
++{
++	struct sock **slot, *old, *sk = NULL;
++	struct socket *sock = NULL;
++	int ret = 0;
++
++	lockdep_assert_held(&wg->device_update_lock);
++	if (family != AF_INET && (family != AF_INET6 || !IS_ENABLED(CONFIG_IPV6)))
++		return -EAFNOSUPPORT;
++	if (fd < -1)
++		return -EINVAL;
++	slot = family == AF_INET ? &wg->tswg_user_sock4 : &wg->tswg_user_sock6;
++	old = *slot;
++	if (fd >= 0) {
++		sock = sockfd_lookup(fd, &ret);
++		if (!sock) {
++			NL_SET_ERR_MSG(extack, "invalid socket file descriptor");
++			return ret;
++		}
++		sk = sock->sk;
++		if (sk && sk == old)
++			goto put_fd;
++		ret = tswg_attach_user_socket(wg, sock, family, extack);
++		if (ret)
++			goto put_fd;
++		wg->tswg_use_user_sockets = true;
++	} else if (!old) {
++		return 0;
++	}
++
++	/* Publish both references before the fd lookup releases the file. */
++	*slot = sk;
++	if (sk && (family == AF_INET || !wg->tswg_user_sock4))
++		wg->incoming_port = ntohs(inet_sk(sk)->inet_sport);
++	if (netif_running(wg->dev))
++		wg_socket_init(wg, wg->incoming_port);
++	tswg_release_user_socket(wg, old);
++	if (sk)
++		schedule_delayed_work(&wg->tswg_socket_reaper, HZ);
++put_fd:
++	if (sock)
++		sockfd_put(sock);
++	return ret;
++}
++
++u32 tswg_socket_flags(struct wg_device *wg)
++{
++	u32 flags = 0;
++
++	lockdep_assert_held(&wg->device_update_lock);
++	if (tswg_user_socket_usable(wg, wg->tswg_user_sock4))
++		flags |= TSWGDEVICE_F_USER_SOCK4;
++	if (tswg_user_socket_usable(wg, wg->tswg_user_sock6))
++		flags |= TSWGDEVICE_F_USER_SOCK6;
++	return flags;
++}
++
++bool tswg_socket_has_user(struct wg_device *wg)
++{
++	return tswg_socket_flags(wg) != 0;
++}
++
++void tswg_socket_detach_all_user(struct wg_device *wg)
++{
++	lockdep_assert_held(&wg->device_update_lock);
++	wg_socket_reinit(wg, NULL, NULL);
++	tswg_release_user_socket(wg, wg->tswg_user_sock4);
++	tswg_release_user_socket(wg, wg->tswg_user_sock6);
++	wg->tswg_user_sock4 = wg->tswg_user_sock6 = NULL;
++}
+--- a/socket.h
++++ b/socket.h
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -14,6 +14,12 @@
+ int wg_socket_init(struct wg_device *wg, u16 port);
+ void wg_socket_reinit(struct wg_device *wg, struct sock *new4,
+ 		      struct sock *new6);
++void tswg_socket_init_reaper(struct wg_device *wg);
++int tswg_socket_set_user(struct wg_device *wg, int family, int fd,
++			 struct netlink_ext_ack *extack);
++bool tswg_socket_has_user(struct wg_device *wg);
++u32 tswg_socket_flags(struct wg_device *wg);
++void tswg_socket_detach_all_user(struct wg_device *wg);
+ int wg_socket_send_buffer_to_peer(struct wg_peer *peer, void *data,
+ 				  size_t len, u8 ds);
+ int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb,
+@@ -25,6 +31,9 @@
+ int wg_socket_endpoint_from_skb(struct endpoint *endpoint,
+ 				const struct sk_buff *skb);
+ void wg_socket_set_peer_endpoint(struct wg_peer *peer,
++				 const struct endpoint *endpoint);
++void tswg_socket_set_no_roam(struct wg_peer *peer, bool no_roam);
++void tswg_socket_update_endpoint(struct wg_peer *peer,
+ 				 const struct endpoint *endpoint);
+ void wg_socket_set_peer_endpoint_from_skb(struct wg_peer *peer,
+ 					  const struct sk_buff *skb);
+--- a/timers.c
++++ b/timers.c
+@@ -5 +5 @@
+-
++/* Modified for tswg by Marco Costa on 2026-12-26. */
+@@ -6,6 +6,7 @@
+ #include "timers.h"
+ #include "device.h"
+ #include "peer.h"
++#include "include/uapi/linux/tswg.h"
+ #include "queueing.h"
+ #include "socket.h"
+ 
+@@ -195,6 +196,7 @@
+ 	peer->timer_handshake_attempts = 0;
+ 	peer->sent_lastminute_handshake = false;
+ 	ktime_get_real_ts64(&peer->walltime_last_handshake);
++	tswg_notify_peer(peer, TSWGEVENT_F_SESSION);
+ }
+ 
+ /* Should be called after an ephemeral key is created, which is before sending a

@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: 2026 Marco Costa
+# SPDX-License-Identifier: BSD-3-Clause
+name: Build Mango 2 alpha
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CGO_ENABLED: "0"
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test packaging and bootstrap
+        run: python3 -B -m unittest discover -s tests
+
+      - name: Prepare pinned build inputs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bc bison flex libelf-dev libssl-dev
+          mkdir -p out/inputs out/ts out/dist
+          cd out/inputs
+          fetch() {
+            curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$2" "$3"
+            echo "$1  $2" | sha256sum -c -
+          }
+          while read -r hash file url; do
+            fetch "$hash" "$file" "$url"
+          done < ../../kernel/inputs
+          fetch 33dd71943e920def060d57cf3d949c8d258d0b310b6cab893b236847e073691e ts.tar.gz \
+            https://codeload.github.com/tailscale/tailscale/tar.gz/259bf03aa0a55c0e3e05ac722059d8f13ad4566a
+          fetch d7add016a4fa533fbd44e5ec07375c8c50f2a0afcc2ea7cc6fee3421488bd40c go.tar.gz \
+            https://github.com/tailscale/go/releases/download/build-7ef7b403648ac3a9481a6e88e8b894eff50b0167/linux-amd64.tar.gz
+          tar -xzf ts.tar.gz -C ../ts --strip-components=1
+          tar -xzf go.tar.gz -C ..
+          echo "$GITHUB_WORKSPACE/out/go/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$GITHUB_WORKSPACE/out/go" >> "$GITHUB_ENV"
+
+      - name: Build Tailscale and test the supervisor
+        working-directory: out/ts
+        run: |
+          sup="$GITHUB_WORKSPACE/supervisor"
+          go test "$sup/alpha-policy.go" "$sup/alpha-policy_test.go"
+          GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -trimpath -buildvcs=false \
+            -ldflags='-s -w' -o ../agent "$sup/alpha-policy.go" \
+            "$sup/alpha-supervisor_linux.go" "$sup/mango-entry_linux.go"
+          "$GITHUB_WORKSPACE/scripts/build-daemon.sh" "$GITHUB_WORKSPACE/out/tswgd"
+
+      - name: Rebuild the stripped module and symbol table
+        run: JOBS=$(nproc) sh kernel/build.sh out/inputs out/build-1087
+
+      - name: Package and verify the release files
+        run: |
+          python3 -B scripts/build.py out/build-1087/tswg.ko out/tswgd out/agent out/mango-1087-alpha1
+          mv out/mango-1087-alpha1.run out/dist/
+          python3 -B scripts/source.py out/inputs/linux.tar.gz out/dist/mango-1087-alpha1-source.tar.gz
+          cp install.sh out/dist/
+          cd out/dist
+          sh install.sh verify - < mango-1087-alpha1.run
+          sha256sum install.sh *.run *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mango-1087-alpha1
+          path: out/dist/
+          if-no-files-found: error
+          retention-days: 7

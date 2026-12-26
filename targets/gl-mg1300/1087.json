@@ -1,0 +1,10 @@
+{
+  "board": "glinet,gl-mg1300",
+  "firmware": "4.11.2",
+  "channel": "release1",
+  "build": "1087",
+  "arch": "mipsel_24kc",
+  "kernel": "5.10.176",
+  "abi": "5.10.176-1-0098f055f625808a4da8751910d9991b",
+  "module_sha256": "bcd0a4bd8b93cad45618d8b2074152bbd90c471873fcec0be47bfc7b25555b93"
+}
