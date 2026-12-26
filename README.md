@@ -8,105 +8,130 @@
   <a href="NOTICE.md">Sources &amp; licences</a>
 </p>
 
-This project ports `tswg.ko` from the [upstream Tailscale draft](https://github.com/tailscale/tailscale/pull/22267) to OpenWrt. It pairs an external kernel module with a compatible build of `tailscaled`. The stock firmware, kernel and native WireGuard installation stay in place.
+tswg-openwrt pairs a port of [Tailscale’s experimental kernel module](https://github.com/tailscale/tailscale/pull/22267) with a compatible build of `tailscaled`. You keep the stock firmware and manage Tailscale from the GL.iNet panel.
 
 ## Architecture
 
-The standard Linux Tailscale client reads packets from a TUN interface and processes WireGuard traffic in userspace. With `tswg`, the kernel handles packet encryption and decryption directly on a network interface. This avoids moving each packet between the kernel and the daemon on the direct path.
+The standard Linux client processes WireGuard packets in userspace. With `tswg`, the kernel encrypts and decrypts packets on direct connections. The daemon still manages keys, peer discovery and relays.
 
-`tailscaled` still manages peer discovery, keys, endpoint selection and relays. On GL.iNet, the web panel controls a single daemon. The add-on uses a separate identity and preserves the original executable and login.
-
-**In preliminary tests on the GL.iNet Mango 2, throughput over a direct Tailscale connection was comparable to native WireGuard on the same router.**
+In preliminary Mango 2 tests with a direct connection to an exit node, tswg achieved throughput close to native WireGuard on the same router.
 
 ## Compatibility
 
-The **GL.iNet Mango 2** is the first router tested on physical hardware. Pull requests for other OpenWrt devices are welcome. Please include the exact firmware build, kernel ABI and results for installation, traffic and rollback.
+The installer currently supports only the firmware build listed below. Pull requests for other OpenWrt devices are welcome.
 
 | Tested device | Firmware | Kernel | Profile |
 | --- | --- | --- | --- |
-| Mango 2 (GL-MG1300) | 4.11.2 release1 build 1087 | 5.10.176 | [gl-mg1300/1087](targets/gl-mg1300/1087.json) |
+| GL.iNet Mango 2 (GL-MG1300) | 4.11.2 release1 build 1087 | 5.10.176 | [gl-mg1300/1087](targets/gl-mg1300/1087.json) |
 
 > [!WARNING]
-> Use this alpha at your own risk and keep physical access to the router. The kernel path bypasses Tailscale’s userspace packet filter. The supervisor enforces a subset of inbound TCP and UDP rules. Flushing the firewall can remove those rules. There is no built-in kill switch if the exit route disappears.
+> This alpha supports client mode only. The kernel path bypasses Tailscale’s userspace packet filter. The supervisor enforces only a subset of inbound TCP and UDP rules. Flushing the firewall can remove those rules. tswg has no built-in kill switch.
 
 ## Installation
 
-Turn off Tailscale in the GL.iNet panel. Leave LAN sharing, WAN sharing and advertising the router as an exit node off. Use a local SSH connection as root.
+1. **Connect over your LAN.** Open an SSH session as root using the router’s local IP address. Keep physical access to the router. An existing kill switch may block Internet access while Tailscale is off.
 
-The [install script](install.sh) runs in the router’s built-in `sh`. It verifies the package digest, firmware, kernel ABI and GL.iNet service files before installing. The current package requires the multicall layout where `/usr/sbin/tailscale` points to `/usr/sbin/tailscaled`, over 52,000 KiB of free flash and over 34,000 KiB of available RAM after download.
+2. **Turn off Tailscale** in the GL.iNet panel. Keep LAN sharing, WAN sharing and exit node advertising off. You can still use another device as an exit node.
 
-To install latest, run the following command on the router. To build from source, see [Manual build](#manual-build).
+3. **Install and enable tswg.** Run the installer on the router and review the summary before confirming.
 
-```sh
-curl -fsSL https://tswg.mcosta.it/install.sh | sh
-```
+   ```sh
+   curl -fsSL https://tswg.mcosta.it/install.sh | sh
+   ```
 
-Installation leaves the add-on inactive. With Tailscale still off, enable it on the router and check its status.
+   Keep Tailscale off. Pause any automatic Tailscale updates before enabling tswg.
 
-```sh
-tswg enable
-tswg status
-```
+   ```sh
+   tswg enable
+   tswg status
+   ```
 
-Expect `provider=alpha`, `boot=on` and `path=stopped`. Turn Tailscale on in GL.iNet, sign in with a separate router identity and choose an exit node. Run `tswg status` again. **`path=kernel`** confirms acceleration. Check the public IP from a LAN client to confirm exit routing. Interactive login and reboot with an active session still need testing.
+   Expect `provider=alpha`, `boot=on` and `path=stopped`.
 
-## Manual build
+4. **Turn Tailscale back on** in GL.iNet. Sign in if prompted. On first sign-in, tswg creates a separate node that may need approval. Run `tswg status` again and look for `path=kernel`.
+
+If you use an exit node, select it in the panel and check the public IP from a connected device.
 
 <details>
-<summary>Build the Mango 2 package from source</summary>
+<summary>Installer checks and local packages</summary>
 
-Start in the repository root. To build `tswg.ko` for firmware 1087, use an x86-64 Linux host with curl, GNU make, GCC, binutils, patch, tar, xz, gzip, Perl, Python 3, bc, bison, flex, OpenSSL and ELF development headers. Use a path without spaces. The build checks the [five pinned downloads](kernel/inputs), extracts the stock configuration, rebuilds the kernel symbol table and verifies the stripped module against the tested digest. Only the external module goes into the installer.
+The [installer](install.sh) checks the exact firmware and kernel before downloading. It verifies the package SHA-256, GL.iNet service files, crypto modules and available space. To preview the checks on the router without installing, run
 
 ```sh
-(
-  set -eu
-  mkdir -p out/inputs
-  while read -r digest file url; do
-    curl -fSL --proto '=https' --proto-redir '=https' -o "out/inputs/$file" "$url"
-  done < kernel/inputs
-  sh kernel/build.sh out/inputs out/build-1087
-)
+curl -fsSL https://tswg.mcosta.it/install.sh | sh -s -- check
 ```
 
-Use a fresh output directory for each build. If you already have the verified module, set `stock_module` below to its absolute path. For the userspace build, put [Tailscale Go 1.27.3](https://github.com/tailscale/go/releases/tag/build-7ef7b403648ac3a9481a6e88e8b894eff50b0167) on your PATH and set `tailscale` to the absolute path of the [pinned Tailscale checkout](https://github.com/tailscale/tailscale/tree/259bf03aa0a55c0e3e05ac722059d8f13ad4566a). Use Python 3.9 or later.
+For a local installation, copy `install.sh` and the `.run` file from the same release to the router. Replace `package.run` with the actual filename.
 
 ```sh
-(
-  set -eu
-  project=$PWD
-  stock_module="$project/out/build-1087/tswg.ko"
-  out=$(mktemp -d)
-  sup="$project/supervisor"
-  cd "$tailscale"
-  export CGO_ENABLED=0 GOTOOLCHAIN=local
-  "$project/scripts/build-daemon.sh" "$out/tswgd"
-  go test "$sup/alpha-policy.go" "$sup/alpha-policy_test.go"
-  GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -trimpath -buildvcs=false \
-    -ldflags='-s -w' -o "$out/agent" "$sup/alpha-policy.go" \
-    "$sup/alpha-supervisor_linux.go" "$sup/mango-entry_linux.go"
-  python3 -B "$project/scripts/build.py" "$stock_module" "$out/tswgd" "$out/agent" "$out/mango-1087-alpha1"
-  echo "$out/mango-1087-alpha1.run"
-)
+sh install.sh install package.run
+```
+
+To verify the download on your computer without running the package, use `sh install.sh verify package.run`.
+
+For unattended installation over SSH, run the following on your computer with the router’s LAN address. `--yes` skips only the confirmation prompt.
+
+```sh
+router=root@192.168.8.1
+script=$(cat install.sh) &&
+  ssh "$router" "set -- install --yes -; $script" < package.run
 ```
 
 </details>
 
-**Install a local package.** From the repository root on your computer, set `package` to the path of `mango-1087-alpha1.run`. Adjust the router address if needed.
+## Manual build
+
+From a clean checkout on x86-64 Linux, run
 
 ```sh
-script=$(cat install.sh) &&
-  ssh root@192.168.8.1 "set -- install -; $script" < "$package"
+./scripts/build.sh gl-mg1300/1087
 ```
 
-Return to [installation](#installation) to enable the add-on.
+The installer, package, matching sources and checksums are in `out/dist/`. Use a fresh `--out` directory for another build.
+
+<details>
+<summary>Build requirements and individual stages</summary>
+
+Use a path without spaces. Install Python 3.9+, curl, GNU make, GCC, binutils, patch, tar, xz, gzip, Perl, bc, bison, flex, OpenSSL and ELF development headers.
+
+```sh
+./scripts/build.sh --step userspace gl-mg1300/1087
+./scripts/build.sh --step kernel gl-mg1300/1087
+./scripts/build.sh --step package gl-mg1300/1087
+(cd out/dist && sha256sum -c SHA256SUMS)
+```
+
+</details>
+
+## Stock Tailscale, Admon and gl-tailscale-fix
+
+- For stock Tailscale or Admon, the installer checks that `/usr/sbin/tailscale` points to `/usr/sbin/tailscaled`.
+- tswg leaves gl-tailscale-fix settings and kill switches unchanged.
+- Before updating Tailscale, Admon, gl-tailscale-fix or the firmware, [disable tswg](#removal).
+
+<details>
+<summary>Separate identities and optional backup</summary>
+
+The original login stays in `/etc/tailscale/` and the tswg login in `/etc/tswg/`. The new node may have a different IP address and need its own tags and permissions.
+
+While enabled, tswg temporarily mounts its supervisor over the original executable. The original stays on flash. tswg records its version and SHA-256 in `/usr/libexec/tswg/.original`.
+
+For an independent backup, use a trusted computer while the original provider is selected. Substitute your router’s LAN address.
+
+```sh
+router=root@192.168.8.1
+ssh "$router" 'cat /usr/sbin/tailscaled' > tailscaled.original
+ssh "$router" 'tailscale version | head -n 1; sha256sum /usr/sbin/tailscaled; ls -l /usr/sbin/tailscale*; cat /etc/glversion /etc/version.type /etc/version.build' > original.txt
+```
+
+Compare the saved file’s SHA-256 with the value in `original.txt`. Keep any authentication backups separate and encrypted.
+
+</details>
 
 ## Removal
 
-Turn off Tailscale in GL.iNet, then run
+- **Pause the tunnel** by turning Tailscale off in GL.iNet. Turn it back on to resume with the same provider.
+- **Restore stock or Admon** with Tailscale off. Run `tswg disable` and `tswg status`. Check for `provider=original` and `boot=off` before restarting Tailscale in GL.iNet. If the original checksum changed, check for an update first.
+- **Remove tswg** with Tailscale off using `tswg uninstall`. Both saved identities are preserved. Turn Tailscale on in GL.iNet to use the original service.
 
-```sh
-tswg disable
-tswg status
-```
-
-With `provider=original` and `boot=off`, you can restart the original service. Disable tswg before updating Tailscale or the firmware. To remove the add-on, run `tswg uninstall` with the service off. It preserves any saved alpha identity in `/etc/tswg`.
+If you integrate tswg-openwrt into another project, attribution to Marco Costa and a link to this repository are appreciated.
