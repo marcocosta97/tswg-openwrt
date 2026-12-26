@@ -38,7 +38,7 @@ Turn off Tailscale in the GL.iNet panel. Leave LAN sharing, WAN sharing and adve
 
 The [install script](install.sh) runs in the router’s built-in `sh`. It verifies the package digest, firmware, kernel ABI and GL.iNet service files before installing. The current package requires the multicall layout where `/usr/sbin/tailscale` points to `/usr/sbin/tailscaled`, over 52,000 KiB of free flash and over 34,000 KiB of available RAM after download.
 
-**Alpha 1 is awaiting publication.** Once the release is available, run this on the router. Until then, use the [manual build](#manual-build) or a local copy of the package.
+For alpha 1, run the following command on the router. To build from source, see [Manual build](#manual-build).
 
 ```sh
 script=$(curl -fsSL --proto '=https' --proto-redir '=https' \
