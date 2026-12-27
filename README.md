@@ -113,7 +113,8 @@ Use a path without spaces. Install Python 3.9+, curl, GNU make, GCC, binutils, p
 
 ## Stock Tailscale, Admon and gl-tailscale-fix
 
-- For stock Tailscale or Admon, the installer checks that `/usr/sbin/tailscale` points to `/usr/sbin/tailscaled`.
+- The installer accepts both stock and Admon symlink layouts and checks the GL.iNet service files against known versions.
+- GL.iNet’s built-in kill switch is separate from gl-tailscale-fix and may block LAN traffic when the exit node is unavailable.
 - tswg leaves gl-tailscale-fix settings and kill switches unchanged.
 - Before updating Tailscale, Admon, gl-tailscale-fix or the firmware, [disable tswg](#removal).
 
