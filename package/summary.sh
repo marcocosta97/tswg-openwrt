@@ -8,6 +8,14 @@ setting() {
 summary() {
     origin=Unknown admon=Unknown fix=Unknown updater=Unknown
     current=$(version)
+    case "$(uci -q get tailscale.settings.killswitch || :)" in
+        0) native=Off ;;
+        1) native='Enabled with an exit node' ;;
+        *) native='Default (enabled with an exit node)' ;;
+    esac
+    if ip -4 rule show pref 5280 | grep -q 'iif br-lan blackhole'; then
+        native="$native (LAN block active)"
+    fi
     # Branding alone is not proof of who installed the binary.
     case "$current" in *.by.admon.*) admon='Branded build' ;; esac
     if test -f /rom/usr/sbin/tailscaled && test ! -L /rom/usr/sbin/tailscaled; then
@@ -33,8 +41,9 @@ Current installation
   Admon: $admon
   gl-tailscale-fix: $fix
   Auto-updater: $updater
-  Kill switch: $(setting kill_switch)
-  Follow exit node: $(setting ks_follow_exit_node)
+  GL.iNet kill switch: $native
+  gl-tailscale-fix / Kill switch: $(setting kill_switch)
+  gl-tailscale-fix / Follow exit node: $(setting ks_follow_exit_node)
 
 Before you continue
   - Use the LAN and keep physical access. Keep Tailscale off in GL.iNet.

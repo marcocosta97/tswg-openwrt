@@ -29,7 +29,33 @@ check_files() {
 @FILES@
 FILES
 }
+# Only locally generated IPv4 replies to the LAN may precede Tailscale table 52.
+# Never give forwarded traffic or a WAN default route this exception.
+lan_file=/var/run/tswg.lan
+lan_rule() {
+    ip -4 rule "$1" pref 5100 iif lo from "$2" to "$3" lookup main suppress_prefixlength 0
+}
+protect_lan() {
+    address=$(uci -q get network.lan.ipaddr)
+    mask=$(uci -q get network.lan.netmask)
+    prefix=$(ipcalc.sh "$address" "$mask" | awk -F= '
+        /^NETWORK=/ {net=$2} /^PREFIX=/ {bits=$2}
+        END {if (net && bits>0 && bits<=32) print net "/" bits}')
+    test -n "$prefix" || fail 'Cannot identify the LAN subnet'
+    existing=$(ip -4 rule show pref 5100)
+    test -z "$existing" || fail 'Routing priority 5100 is in use'
+    printf '%s %s\n' "$address" "$prefix" >"$lan_file.tmp"
+    lan_rule add "$address" "$prefix" || { rm -f "$lan_file.tmp"; return 1; }
+    mv "$lan_file.tmp" "$lan_file"
+}
 release() {
+    if test -f "$lan_file"; then
+        read -r address prefix <"$lan_file"
+        if test -n "$(ip -4 rule show pref 5100)"; then
+            lan_rule del "$address" "$prefix" || return 1
+        fi
+        rm "$lan_file"
+    fi
     for module in tswg @RELEASE_MODULES@; do
         if test -f "/var/run/tswg.$module"; then
             if test -d "/sys/module/$module"; then rmmod "$module" || return 1; fi
@@ -49,7 +75,8 @@ attach() {
     check_files
     idle
     if nft list tables | grep -qw tswg_alpha; then fail 'Stale firewall table'; fi
-    record_original
+    # Preserve the pre-enable baseline across boots and avoid hashing flash twice.
+    if test "$1" = enable || test ! -s "$base/.original"; then record_original; fi
     trap 'if ! mounted; then release; fi' EXIT
     release_modules="@RELEASE_MODULES@"
     for pair in @CRYPTO_MODULES@; do
@@ -64,6 +91,7 @@ attach() {
     touch /var/run/tswg.tswg
     test "$(cat /sys/module/tswg/initstate)" = live
     idle
+    protect_lan
     mount -o bind "$base/agent" "$daemon"
     ours
     trap - EXIT
@@ -93,16 +121,19 @@ case "$1" in
     status)
         if ours; then echo 'provider=alpha'; elif mounted; then echo 'provider=unknown'; else echo 'provider=original'; fi
         if test -L "$boot"; then echo boot=on; else echo boot=off; fi
+        if test -f "$lan_file"; then
+            if ip -4 rule show pref 5100 | grep -q 'iif lo'; then echo lan=protected; else echo lan=missing; fi
+        fi
         if ip -d link show tailscale0 2>/dev/null | grep -qw tswg; then
             echo path=kernel
         elif test -e /sys/class/net/tailscale0; then echo path=other; else echo path=stopped; fi
         if nft list set inet tswg_alpha live 2>/dev/null | grep -qw tailscale0; then echo grants=live; else echo grants=closed; fi ;;
-    attach) attach ;;
+    attach) attach boot ;;
     detach) detach ;;
     enable)
         disabled
         if ! absent "$boot"; then test "$(readlink "$boot")" = ../init.d/tswg; fi
-        attach
+        attach enable
         if absent "$boot"; then ln -s ../init.d/tswg "$boot" || { detach; exit 1; }; fi ;;
     disable|uninstall)
         disabled

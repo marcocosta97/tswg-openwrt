@@ -13,14 +13,23 @@ check_board() {
     detect
     test "$detected" = '@KEY@' || fail "Package requires @NAME@ (@KEY@). Detected $detected"
     test "$(cat /proc/sys/kernel/modules_disabled)" = 0 || fail 'Kernel module loading disabled'
-    test "$(readlink /usr/sbin/tailscale)" = "$daemon" &&
+    case "$(readlink /usr/sbin/tailscale)" in
+        "$daemon"|tailscaled) ;;
+        *) fail 'Restore the GL multicall layout' ;;
+    esac
+    test /usr/sbin/tailscale -ef "$daemon" &&
         test -x "$daemon" && test -f "$daemon" && test ! -L "$daemon" ||
         fail 'Restore the GL multicall layout: /usr/sbin/tailscale -> /usr/sbin/tailscaled'
     test /etc/rc.d/S80tailscale -ef /etc/init.d/tailscale ||
         fail 'Restore the GL S80tailscale startup link'
-    for tool in flock nft ip uci mount umount insmod rmmod sha256sum pidof timeout; do
+    for tool in flock nft ip ipcalc.sh uci mount umount insmod rmmod sha256sum pidof timeout; do
         command -v "$tool" >/dev/null || fail "Missing required command: $tool"
     done
+    gl_digest=$(sha256sum /usr/bin/gl_tailscale)
+    case "${gl_digest%% *}" in
+        @GL_HASHES@) ;;
+        *) fail 'Restore a supported GL.iNet gl_tailscale script' ;;
+    esac
     sha256sum -c - <<'PINS' >/dev/null || fail 'Restore the matching GL service files and crypto modules'
 @PINS@
 PINS
@@ -40,6 +49,8 @@ idle() {
         fail 'Wait for Tailscale to stop in the GL.iNet panel'
 }
 disabled() {
-    test "$(uci -q get tailscale.settings.enabled)" = 0 || fail 'Turn off Tailscale in the GL.iNet panel first'
+    # Factory config omits enabled. Match the init script's default only for a valid section.
+    test "$(uci -q get tailscale.settings)" = settings || fail 'Missing GL Tailscale settings'
+    test "$(uci -q get tailscale.settings.enabled || echo 0)" = 0 || fail 'Turn off Tailscale in the GL.iNet panel first'
     idle
 }

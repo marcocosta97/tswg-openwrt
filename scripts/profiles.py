@@ -53,8 +53,13 @@ def load_target(name, root=ROOT):
         require(type(t[key]) is int and t[key] > 0, key)
     require(t['service'] == 'gl-multicall' and 10 <= t['start'] < 80, 'GL service')
     fields(t['gl_files'], '/usr/bin/gl_tailscale /usr/lib/oui-httpd/rpc/tailscale /etc/init.d/tailscale')
-    for digest in t['gl_files'].values():
-        matches(SHA, digest)
+    for path, digest in t['gl_files'].items():
+        if path == '/usr/bin/gl_tailscale':
+            require(isinstance(digest, list) and digest, path)
+            for value in digest:
+                matches(SHA, value)
+        else:
+            matches(SHA, digest)
     for key in ('crypto', 'depends'):
         require(isinstance(t[key], list) and t[key], key)
     for dep in t['depends']:

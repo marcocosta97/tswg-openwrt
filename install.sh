@@ -55,7 +55,7 @@ select_package() {
         asset=$file
         digest=$sum
     done <<'TARGETS'
-gl-mg1300/1087 mango-1087-alpha2.run 77ce66a28cb505661c2c893ebc7a08853ea8439b3d1b2cfa5b17cc0679647170 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
+gl-mg1300/1087 mango-1087-alpha3.run 443154263eab6084cca846e4340a3603c75e718dc9f1b8f82064397d372929f1 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
 TARGETS
     case "$count" in
         1) ;;
@@ -94,7 +94,7 @@ main() {
     fi
     if test "$action" = verify; then select_package; fi
     if test -z "$input"; then
-        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.2/$asset
+        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.3/$asset
         printf '\nDownloading %s\n' "$asset"
         meter=-s
         if test -t 2; then meter=--progress-bar; fi

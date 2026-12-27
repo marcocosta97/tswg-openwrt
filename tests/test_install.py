@@ -22,6 +22,10 @@ TOOLS = {
     'uname': 'echo 5.10.176',
     'df': 'echo "disk 100000 0 99999"',
     'uci': '''case "$3" in
+    network.lan.ipaddr) echo 192.168.9.1 ;;
+    network.lan.netmask) echo 255.255.255.0 ;;
+    tailscale.settings) echo settings ;;
+    tailscale.settings.killswitch) cat "$R/native" ;;
     tailscale.settings.port) cat "$R/port" 2>/dev/null ;;
     tailscale.settings.state_file) cat "$R/state_file" 2>/dev/null ;;
     tailscale.settings.enabled) cat "$R/enabled" ;;
@@ -29,7 +33,14 @@ TOOLS = {
     ts-fix.settings.ks_follow_exit_node) echo 0 ;;
     *) exit 1 ;;
 esac''',
-    'ip': 'test -e "$R/sys/class/net/tailscale0" && echo tswg',
+    'ipcalc.sh': 'echo NETWORK=192.168.9.0; echo PREFIX=24',
+    'ip': '''case "$*" in
+    "-4 rule show pref 5280") test ! -f "$R/block" || echo '5280: from all iif br-lan blackhole' ;;
+    "-4 rule show pref 5100") test ! -f "$R/rule" || cat "$R/rule" ;;
+    "-4 rule add "*) test ! -f "$R/rule"; shift 3; echo "$*" > "$R/rule" ;;
+    "-4 rule del "*) shift 3; test "$(cat "$R/rule")" = "$*"; rm "$R/rule" ;;
+    *) test -e "$R/sys/class/net/tailscale0" && echo tswg ;;
+esac''',
     'flock': ':', 'nft': 'exit 1', 'pidof': 'exit 1',
     'timeout': 'shift; exec "$@"',
     'mount': '''mv "$4" "$R/covered"
@@ -83,6 +94,7 @@ class RouterTest(unittest.TestCase):
         for name in t['gl_files']:
             self.put(name[1:])
             t['gl_files'][name] = sha256(b'').hexdigest()
+        t['gl_files']['/usr/bin/gl_tailscale'] = [sha256(x).hexdigest() for x in (b'', b'stock')]
         for mod in t['crypto']:
             self.put('lib/modules/' + t['kernel'] + '/' + mod['module'] + '.ko')
             mod['sha256'] = sha256(b'').hexdigest()
@@ -113,6 +125,41 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(proc.returncode == 0, ok, output)
         self.assertNotIn('private-', output)
         return output
+
+    def test_stock(self):
+        link = self.root / 'usr/sbin/tailscale'
+        link.unlink()
+        link.symlink_to('tailscaled')
+        self.put('usr/bin/gl_tailscale', 'stock')
+        (self.root / 'enabled').unlink()
+        out = self.call(self.script, 'check')
+        self.assertIn('GL.iNet kill switch: Default', out)
+        self.put('native', '0')
+        self.put('block')
+        self.assertIn('GL.iNet kill switch: Off (LAN block active)', self.call(self.script, 'check'))
+        link.unlink()
+        link.symlink_to('./tailscaled')
+        self.assertIn('multicall', self.call(self.script, 'check', ok=False))
+
+    def test_lan_rule(self):
+        self.call(self.pkg, 'install', '--yes')
+        rule = self.put('rule', 'foreign')
+        self.assertIn('5100', self.call(self.cli, 'enable', ok=False))
+        self.assertEqual(rule.read_text(), 'foreign')
+        self.assertFalse((self.root / 'sys/module/tswg').exists())
+        rule.unlink()
+        self.call(self.cli, 'enable')
+        self.assertEqual(rule.read_text().strip(), 'pref 5100 iif lo from 192.168.9.1 '
+                         'to 192.168.9.0/24 lookup main suppress_prefixlength 0')
+        self.assertIn('lan=protected', self.call(self.cli, 'status'))
+        self.call(self.cli, 'detach')
+        self.assertFalse(rule.exists())
+        baseline = (self.base / '.original').read_bytes()
+        self.original.write_text('#!/bin/sh\necho updated\n')
+        self.call(self.cli, 'attach')
+        self.assertEqual((self.base / '.original').read_bytes(), baseline)
+        self.assertIn('changed', self.call(self.cli, 'disable'))
+        self.assertFalse(rule.exists())
 
     def test_summary(self):
         self.assertIn('Original: Unknown', self.call(self.pkg, 'check'))

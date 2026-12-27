@@ -13,7 +13,7 @@ import tarfile
 from profiles import KEYS, ROOT, load_target, validate
 
 HERE = ROOT / 'package'
-TAG = 'v0.1.0-alpha.2'
+TAG = 'v0.1.0-alpha.3'
 
 
 def kernel_deps(t):
@@ -93,6 +93,7 @@ def render(target, name, **fields):
             text = text.replace('@' + key + '@', (HERE / part).read_text().rstrip())
     if target:
         pins = dict(target['gl_files'])
+        fields['gl_hashes'] = '|'.join(pins.pop('/usr/bin/gl_tailscale'))
         for mod in target['crypto']:
             pins[f"/lib/modules/{target['kernel']}/{mod['module']}.ko"] = mod['sha256']
         fields.update(key=detection(target), pins='\n'.join(f'{v}  {k}' for k, v in pins.items()),
