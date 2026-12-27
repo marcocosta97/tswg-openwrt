@@ -33,7 +33,7 @@ jobs:
           path: |
             out/*/*/tswgd
             out/*/*/agent
-          key: go-${{ steps.profiles.outputs.userspace }}-${{ hashFiles('supervisor/**', 'scripts/inputs', 'scripts/build-daemon.sh', 'scripts/release.py', 'scripts/profiles.py', 'LICENSES/**') }}
+          key: go-${{ steps.profiles.outputs.userspace }}-${{ hashFiles('supervisor/**', 'scripts/inputs', 'scripts/tswg.patch', 'scripts/build-daemon.sh', 'scripts/release.py', 'scripts/profiles.py', 'LICENSES/**') }}
 
       # Source packaging also requires the pinned Linux archive.
       - name: Cache kernel modules and Linux sources

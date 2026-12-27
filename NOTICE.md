@@ -18,6 +18,6 @@ The reconstruction targets the external module on firmware 1087. The public kern
 
 ## Userspace binaries
 
-The daemon and supervisor use [Tailscale](https://github.com/tailscale/tailscale/tree/259bf03aa0a55c0e3e05ac722059d8f13ad4566a) under its [BSD 3-Clause licence](LICENSES/Tailscale-BSD-3-Clause) and the [Tailscale Go toolchain](https://github.com/tailscale/go/tree/7ef7b403648ac3a9481a6e88e8b894eff50b0167). The [Go component notices](LICENSES/Go-dependencies.txt) cover the toolchain, linked modules and additional package notices for the pinned Linux MIPSLE binaries, including [Tailscale's WireGuard fork](https://github.com/tailscale/wireguard-go/blob/79ead109a81a8f57c75ac9e6ddee61714c82744b/LICENSE).
+The daemon and supervisor use [Tailscale](https://github.com/tailscale/tailscale/tree/d2641f8fb86254fe12d145ff57e6846603ef0257) with [tswg changes](https://github.com/tailscale/tailscale/tree/259bf03aa0a55c0e3e05ac722059d8f13ad4566a) under its [BSD 3-Clause licence](LICENSES/Tailscale-BSD-3-Clause) and the [Tailscale Go toolchain](https://github.com/tailscale/go/tree/ee691292343f9e120054d09de48b27f42af2af6c). The [Go component notices](LICENSES/Go-dependencies.txt) cover the toolchain, linked modules and additional package notices for the pinned Linux MIPSLE binaries, including [Tailscale's WireGuard fork](https://github.com/tailscale/wireguard-go/blob/5d2f71d368893e2a40c8e58ebedce5ebc42d0d00/LICENSE).
 
 The installer places the notices and licence texts in `/usr/libexec/tswg/NOTICE`.

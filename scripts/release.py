@@ -105,6 +105,7 @@ def compile_userspace(targets, out, cache):
         ts = work / 'ts'
         ts.mkdir()
         run('tar', '-xzf', work / 'ts.tar.gz', '-C', ts, '--strip-components=1')
+        run('patch', '-p1', '-F0', '-f', '-i', ROOT / 'scripts/tswg.patch', cwd=ts)
         run('tar', '-xzf', work / 'go.tar.gz', '-C', work)
         env = dict(os.environ, GOROOT=str(work / 'go'), PATH=str(work / 'go/bin') + ':' + os.environ['PATH'],
                    GOTOOLCHAIN='local', GOFLAGS='-mod=readonly', CGO_ENABLED='0')

@@ -13,7 +13,7 @@ import tarfile
 from profiles import KEYS, ROOT, load_target, validate
 
 HERE = ROOT / 'package'
-TAG = 'v0.1.0-alpha.3'
+TAG = 'v0.1.0-dev.1067'
 
 
 def kernel_deps(t):

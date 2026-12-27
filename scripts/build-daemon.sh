@@ -8,7 +8,7 @@ sup=$(cd "$(dirname "$0")/../supervisor" && pwd)
 revision=${TS_REVISION:?}
 : "${GOARCH:?}" "${BASE_SHA256:?}"
 version=$(cat VERSION.txt)
-test "$version" = 1.105.0
+test "$version" = 1.106.7
 tags=ts_include_cli,ts_omit_acme,ts_omit_drive,ts_omit_webclient,ts_omit_ssh,ts_omit_serve,ts_omit_oauthkey,ts_omit_relayserver,ts_omit_taildrop,ts_omit_systray,ts_omit_clientupdate
 export CGO_ENABLED=0 GOTOOLCHAIN=local GOOS=linux
 mkdir "$out"
@@ -25,7 +25,7 @@ else
     hash=$(shasum -a 256 "$tmp/base")
 fi
 test "${hash%% *}" = "$BASE_SHA256"
-short="$version-tswg.alpha1"
+short="$version-tswg.dev"
 long="$short-t$(printf '%.11s' "$revision")"
 compile " -X tailscale.com/version.shortStamp=$short -X tailscale.com/version.longStamp=$long -X tailscale.com/version.gitCommitStamp=$revision" "$out/tswgd"
 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$out/agent" \

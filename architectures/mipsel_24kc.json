@@ -4,9 +4,9 @@
   "goarch": "mipsle",
   "go_options": {"GOMIPS": "softfloat"},
   "userspace_abi": "linux-static-softfloat",
-  "base_sha256": "90daf1ecc4246dfd35248170455e595a43fbf6ceaba3abd85e64f7eb86547890",
-  "daemon_sha256": "5e4e195a4bb38e2d3e9bcb8c0325aa5cd6efd485514ab841fb1ba71da26f285f",
-  "agent_sha256": "050951165ce61975b4c3c533cf8ccd9eba2ac903565ed0495bdbaeff74234df4",
+  "base_sha256": "323ee21d075d50576545322ba4e560a22c3c712c34b164cdc4bf48f2c9210d5a",
+  "daemon_sha256": "0a5b4d664c2c51db0923ee7e041cd8c74485e4ca9452730b9d388c5a4069031d",
+  "agent_sha256": "33977b6868e7c01dadb7af545e9ed263349ace580f2d4faa322a0f9cddfa18b8",
   "notices": "Go-dependencies.txt",
-  "notices_sha256": "638fa88b8c41f48f0f6127336334aea407e6e7c1e24a1f4fba2cff9b2cb39ea8"
+  "notices_sha256": "bf569b23c59da96ead2c1642c961fd3755cb1bc603d7bfcf03a792999ddfe247"
 }
