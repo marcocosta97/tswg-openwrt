@@ -16,6 +16,12 @@ case "$action" in
     install) test "$#" = 1 || { test "$#" = 2 && test "$2" = --yes; } || exit 2 ;;
     *) exit 2 ;;
 esac
+check_ram() {
+    available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    case "$available" in ''|*[!0-9]*) fail 'Cannot determine available RAM' ;; esac
+    test "$available" -gt @RAM_KIB@ ||
+        fail "Available RAM: $available KiB. Need more than @RAM_KIB@ KiB. Free memory and retry."
+}
 preflight() {
     check_board
     disabled
@@ -30,12 +36,12 @@ preflight() {
         test -f /etc/tswg/@MARKER@ && test ! -L /etc/tswg/@MARKER@ || fail 'Unrecognized /etc/tswg. Preserve it and inspect before retrying.'
     fi
     df -k /usr/libexec | awk 'END {exit !($4>@FLASH_KIB@)}' || fail 'Need over @FLASH_KIB@ KiB free flash'
-    awk '/^MemAvailable:/ {ok=$2>@RAM_KIB@} END {exit !ok}' /proc/meminfo || fail 'Need over @RAM_KIB@ KiB available RAM'
+    check_ram
     test -s /usr/lib/opkg/status || fail 'Missing opkg database'
     command -v opkg >/dev/null || fail 'Restore the opkg database and tools'
 }
+printf '\nChecking router and packages...\n'
 preflight
-summary
 offset=@OFFSET@
 tmp=$(mktemp -d /tmp/tswg-package.XXXXXX)
 stage=
@@ -55,34 +61,44 @@ trap cleanup EXIT
 trap 'exit 1' INT HUP TERM
 tail -c "+$offset" "$0" | head -c @KMOD_SIZE@ >"$tmp/@KMOD@"
 tail -c "+$((offset + @KMOD_SIZE@))" "$0" >"$tmp/@USER@"
-(cd "$tmp" && sha256sum -c - <<'PINS'
+(cd "$tmp" && sha256sum -c - >/dev/null <<'PINS'
 @ARCHIVES@
 PINS
 )
-echo '@NAME@ preflight passed'
+# Only the bootstrap's private copy is disposable. Keep standalone .run files.
+case "$0" in
+    /tmp/tswg-download.??????/package.run)
+        if test "${temporary_bundle:-}" = 1; then rm "$0"; fi ;;
+esac
+check_ram
+summary
+printf '\nChecks passed. Available RAM: %s KiB.\n' "$available"
 test "$action" = install || exit 0
 if test "${2:-}" != --yes; then
     if ! ( : </dev/tty ) 2>/dev/null; then
         fail 'No controlling terminal. Use ssh -t with a local file, or explicitly pass install --yes.'
     fi
-    printf 'Continue? [y/N] '
+    printf '\nContinue? [y/N] '
     IFS= read -r reply </dev/tty || fail 'Cancelled'
     case "$reply" in y|Y|yes|Yes|YES) ;; *) fail 'Cancelled' ;; esac
 fi
 exec 9>/var/run/tswg-admin.lock
 flock -w 3 9 || fail 'Transition in progress'
 preflight
+printf '\n[1/3] Installing packages into staging...\n'
 stage=$(mktemp -d /usr/libexec/.tswg.XXXXXX)
 mkdir -p "$stage/usr/libexec/tswg" "$stage/var/lock" "$stage/var/opkg-lists" "$stage/usr/lib/opkg/info" "$stage/etc/opkg" "$stage/tmp"
 cp /usr/lib/opkg/status "$stage/usr/lib/opkg/status"
 cp /usr/lib/opkg/info/*.list "$stage/usr/lib/opkg/info/"
 printf 'dest root /\narch all 1\narch noarch 1\narch @ARCH@ 10\n' >"$tmp/opkg.conf"
 opkg --offline-root "$stage" -f "$tmp/opkg.conf" install "$tmp/@KMOD@" "$tmp/@USER@"
-(cd "$stage/usr/libexec/tswg" && sha256sum -c - <<'PAYLOAD'
+echo '[2/3] Verifying installed files...'
+(cd "$stage/usr/libexec/tswg" && sha256sum -c - >/dev/null <<'PAYLOAD'
 @PAYLOAD@
 PAYLOAD
 )
 disabled
+echo '[3/3] Installing tswg commands...'
 if test ! -e /etc/tswg; then
     mkdir /etc/tswg
     touch /etc/tswg/@MARKER@
@@ -94,7 +110,15 @@ ln -s "$base/tswg" /usr/sbin/tswg
 ln -s "$base/init" /etc/init.d/tswg
 publishing=
 cat <<'HELP'
-Installed inactive.
-@USAGE@
+
+Installed inactive. Keep Tailscale off in GL.iNet.
+
+Next steps
+  1. Run: tswg enable
+  2. Run: tswg status   (expect provider=alpha, boot=on, path=stopped)
+  3. Turn on Tailscale in GL.iNet and sign in if prompted.
+  4. Run: tswg status   (expect path=kernel)
+
+Run tswg --help for rollback and removal instructions.
 HELP
 exit 0

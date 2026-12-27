@@ -55,7 +55,7 @@ select_package() {
         asset=$file
         digest=$sum
     done <<'TARGETS'
-gl-mg1300/1087 mango-1087-alpha1.run 37a38fb256e8d30d3b7f26a82df3426c556d1907a4f26079d54a3d681d0812a0 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
+gl-mg1300/1087 mango-1087-alpha2.run 77ce66a28cb505661c2c893ebc7a08853ea8439b3d1b2cfa5b17cc0679647170 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
 TARGETS
     case "$count" in
         1) ;;
@@ -94,12 +94,21 @@ main() {
     fi
     if test "$action" = verify; then select_package; fi
     if test -z "$input"; then
-        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.1/$asset
-        curl -fSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.2/$asset
+        printf '\nDownloading %s\n' "$asset"
+        meter=-s
+        if test -t 2; then meter=--progress-bar; fi
+        curl "$meter" -fSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
             --max-time 300 -o "$pkg" "$url"
     fi
-    printf '%s  %s\n' "$digest" "$pkg" | sha256sum -c - || fail 'Package SHA-256 mismatch'
-    if test "$action" != verify; then sh "$pkg" "$action" ${yes:+"$yes"}; fi
+    printf '%s  %s\n' "$digest" "$pkg" | sha256sum -c - >/dev/null || fail 'Package SHA-256 mismatch'
+    echo 'Package SHA-256 verified.'
+    if test "$action" != verify; then
+        # Run just the verified header so the shell never holds the tmpfs bundle open.
+        header=$(LC_ALL=C sed '/^exit 0$/q' "$pkg")
+        sh -c "temporary_bundle=1
+$header" "$pkg" "$action" ${yes:+"$yes"}
+    fi
 }
 
 main "$@"

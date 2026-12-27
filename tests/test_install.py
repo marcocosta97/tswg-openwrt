@@ -129,6 +129,35 @@ class RouterTest(unittest.TestCase):
         self.assertFalse(self.base.exists())
         self.assertFalse((self.root / 'etc/tswg').exists())
 
+    def test_download_released_before_confirmation(self):
+        # Model tmpfs pressure only when both the download and extracted IPKs exist.
+        self.put('bin/awk', """#!/bin/sh
+if test "$2" = "$R/proc/meminfo"; then
+    for bundle in "$R"/tmp/tswg-download.*/package.run; do
+        for ipk in "$R"/tmp/tswg-package.*/*.ipk; do
+            if test -f "$bundle" && test -f "$ipk"; then echo 28000; exit; fi
+        done
+    done
+fi
+exec /usr/bin/awk "$@"
+""", 0o755)
+        output = self.call(self.script, 'install', self.pkg, ok=False)
+        self.assertIn('No controlling terminal', output)
+        self.assertIn('Available RAM: 99000 KiB', output)
+        self.assertTrue(self.pkg.exists())
+        self.assertFalse(list((self.root / 'tmp').glob('tswg-*')))
+
+    def test_ram_guard(self):
+        self.put('proc/meminfo', 'MemAvailable: 34000 kB')
+        output = self.call(self.script, 'check', ok=False)
+        self.assertIn('Available RAM: 34000 KiB', output)
+        self.assertNotIn('Checks passed', output)
+        self.put('proc/meminfo', 'MemAvailable: 48000 kB')
+        self.put('bin/flock', '#!/bin/sh\necho "MemAvailable: 32000 kB" >"$R/proc/meminfo"\n', 0o755)
+        output = self.call(self.script, 'install', '--yes', ok=False)
+        self.assertIn('Available RAM: 32000 KiB', output)
+        self.assertFalse(self.base.exists())
+
     def test_confirmation(self):
         self.assertIn('No controlling terminal', self.call(self.script, 'install', '-',
                       data=self.pkg.read_bytes(), ok=False))
@@ -201,6 +230,8 @@ class RouterTest(unittest.TestCase):
         for i in range(2):
             out = self.call(self.script, 'install', '--yes', '-', data=self.pkg.read_bytes())
             self.assertIn('Installed inactive', out)
+            for step in ('[1/3]', '[2/3]', '[3/3]', 'Next steps'):
+                self.assertIn(step, out)
             self.assertIn('provider=original', self.call(self.cli, 'status'))
             self.assertIn('boot=off', self.call(self.cli, '--help'))
             original = self.original.read_bytes()

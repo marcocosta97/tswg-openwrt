@@ -8,7 +8,7 @@
   "abi": "5.10.176-1-0098f055f625808a4da8751910d9991b",
   "module_sha256": "bcd0a4bd8b93cad45618d8b2074152bbd90c471873fcec0be47bfc7b25555b93",
   "platform": "ramips-22.03.4",
-  "asset": "mango-1087-alpha1",
+  "asset": "mango-1087-alpha2",
   "revision": 1,
   "config_url": "https://fw.gl-inet.com/releases/v22.03.4/kmod-4.10.0/mg1300/kmod-ikconfig_5.10.176-1_mipsel_24kc.ipk",
   "config_sha256": "6ead553318d3e1533dd504cbff0e6137cda2c963cf06340138eacac1b58c8a3a",

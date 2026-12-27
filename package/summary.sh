@@ -21,20 +21,33 @@ summary() {
         updater='Possible scheduled update'
     fi
     cat <<SUMMARY
-Device: $board / $firmware $channel build $build. Target: @NAME@
-Kernel: $kernel / $abi / $arch
-Tailscale: $current. Original: $origin. Admon: $admon
-gl-tailscale-fix: $fix. Auto-updater: $updater
-Kill switch: $(setting kill_switch). Follow exit node: $(setting ks_follow_exit_node)
-Use a local LAN with physical access. Turn Tailscale off in GL.iNet before installing or switching.
-GL.iNet keeps one service. A bind mount covers the original binary while enabled.
-The original stays on flash. This is not a backup. Consider an external copy.
-Existing /etc/tailscale/ login stays separate. A new /etc/tswg/ login creates
-a separate node. Its IP, approval, tags and permissions may differ.
-Disable tswg before Tailscale, Admon, gl-tailscale-fix or firmware updates.
-Pause conflicting auto-updaters yourself before enabling tswg.
-Existing kill switches may block Internet during stops or switches.
-Experimental client only. No built-in kill switch. Kernel ACL coverage is partial:
-only a subset of inbound TCP/UDP rules. A firewall flush can remove them.
+
+Router  (@NAME@)
+  Device: $board
+  Firmware: $firmware $channel build $build
+  Kernel: $kernel ($arch)
+
+Current installation
+  Tailscale: $current
+  Original: $origin
+  Admon: $admon
+  gl-tailscale-fix: $fix
+  Auto-updater: $updater
+  Kill switch: $(setting kill_switch)
+  Follow exit node: $(setting ks_follow_exit_node)
+
+Before you continue
+  - Use the LAN and keep physical access. Keep Tailscale off in GL.iNet.
+  - GL.iNet manages one service. Enabling tswg mounts it over the original
+    binary. The original stays on flash. Back it up separately.
+  - The login in /etc/tailscale/ is preserved. A new login in /etc/tswg/
+    creates a separate node. Its IP, approval, tags and permissions may differ.
+  - Pause automatic updates. Disable tswg before updating Tailscale,
+    Admon, gl-tailscale-fix or the firmware.
+
+Experimental client only. Use at your own risk.
+  - No built-in kill switch. Existing switches may block Internet access.
+  - Kernel ACL coverage is partial. Only a subset of inbound TCP/UDP rules
+    is enforced. Flushing the firewall can remove those rules.
 SUMMARY
 }

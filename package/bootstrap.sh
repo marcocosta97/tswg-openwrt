@@ -73,11 +73,20 @@ main() {
     if test "$action" = verify; then select_package; fi
     if test -z "$input"; then
         url=@BASE@/$asset
-        curl -fSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+        printf '\nDownloading %s\n' "$asset"
+        meter=-s
+        if test -t 2; then meter=--progress-bar; fi
+        curl "$meter" -fSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
             --max-time 300 -o "$pkg" "$url"
     fi
-    printf '%s  %s\n' "$digest" "$pkg" | sha256sum -c - || fail 'Package SHA-256 mismatch'
-    if test "$action" != verify; then sh "$pkg" "$action" ${yes:+"$yes"}; fi
+    printf '%s  %s\n' "$digest" "$pkg" | sha256sum -c - >/dev/null || fail 'Package SHA-256 mismatch'
+    echo 'Package SHA-256 verified.'
+    if test "$action" != verify; then
+        # Run just the verified header so the shell never holds the tmpfs bundle open.
+        header=$(LC_ALL=C sed '/^exit 0$/q' "$pkg")
+        sh -c "temporary_bundle=1
+$header" "$pkg" "$action" ${yes:+"$yes"}
+    fi
 }
 
 main "$@"
