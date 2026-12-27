@@ -25,7 +25,13 @@ The installer currently supports only the firmware build listed below. Pull requ
 | GL.iNet Mango 2 (GL-MG1300) | 4.11.2 release1 build 1087 | 5.10.176 | [gl-mg1300/1087](targets/gl-mg1300/1087.json) |
 
 > [!WARNING]
-> This alpha supports client mode only. The kernel path bypasses Tailscale’s userspace packet filter. The supervisor enforces only a subset of inbound TCP and UDP rules. Flushing the firewall can remove those rules. tswg has no built-in kill switch.
+> **Experimental software. Use at your own risk.**
+>
+> Known limitations:
+> - Only Tailscale client mode is supported.
+> - The kernel path bypasses Tailscale’s userspace packet filter. The supervisor enforces a subset of inbound TCP and UDP rules.
+> - Flushing the firewall can remove these rules.
+> - No built-in kill switch is provided.
 
 ## Installation
 
