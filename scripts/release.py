@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Build complete packages from one clean revision. Inputs are cached by digest."""
 import argparse
+import json
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -82,6 +83,21 @@ def variant(t):
     return (t['goarch'], t['userspace_abi'], tuple(sorted(t['go_options'].items())), t['service'])
 
 
+def profile_keys(targets):
+    # Package names, revisions and installer limits do not affect compiled files.
+    fields = {
+        'userspace': 'name arch service goarch go_options userspace_abi base_sha256 daemon_sha256 '
+                     'agent_sha256 notices notices_sha256',
+        'kernel': 'name arch platform kernel kernel_arch cross_compile patches config_url '
+                  'config_sha256 extracted_sha256 module_sha256',
+    }
+    keys = {}
+    for step, names in fields.items():
+        inputs = [{k: t[k] for k in names.split()} for t in targets]
+        keys[step] = sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return keys
+
+
 def compile_userspace(targets, out, cache):
     with TemporaryDirectory(dir=out) as tmp:
         work = Path(tmp)
@@ -141,7 +157,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('targets', nargs='*', metavar='MODEL/BUILD')
     parser.add_argument('--all', action='store_true', help='all tracked target profiles')
-    parser.add_argument('--step', choices=['userspace', 'kernel', 'package'])
+    parser.add_argument('--step', choices=['userspace', 'kernel', 'package', 'cache-keys'])
     parser.add_argument('--out', type=Path, default=ROOT / 'out')
     args = parser.parse_args()
     require(args.all != bool(args.targets), 'specify targets or --all')
@@ -152,6 +168,10 @@ def main():
                  for p in sorted((ROOT / 'targets').glob('*/*.json'))]
     targets = [load_target(n) for n in names]
     validate(targets)
+    if args.step == 'cache-keys':
+        for name, key in profile_keys(targets).items():
+            print(f'{name}={key}')
+        return
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     if commit and (out / 'dist').exists():

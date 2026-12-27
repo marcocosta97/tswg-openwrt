@@ -22,14 +22,46 @@ jobs:
       - name: Test packaging and bootstrap
         run: python3 -B -m unittest discover -s tests
 
-      - name: Prepare pinned build inputs
+      - name: Identify compilation inputs
+        id: profiles
+        run: ./scripts/build.sh --all --step cache-keys >> "$GITHUB_OUTPUT"
+
+      - name: Cache Tailscale and supervisor
+        id: userspace
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/*/*/tswgd
+            out/*/*/agent
+          key: go-${{ steps.profiles.outputs.userspace }}-${{ hashFiles('supervisor/**', 'scripts/inputs', 'scripts/build-daemon.sh', 'scripts/release.py', 'scripts/profiles.py', 'LICENSES/**') }}
+
+      # Source packaging also requires the pinned Linux archive.
+      - name: Cache kernel modules and Linux sources
+        id: kernel
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/*/*/tswg.ko
+            out/inputs/*/linux.tar.gz
+          key: kernel-${{ steps.profiles.outputs.kernel }}-${{ hashFiles('kernel/**', 'scripts/release.py', 'scripts/profiles.py') }}
+
+      - name: Prepare kernel build tools
+        if: steps.kernel.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y bc bison flex libelf-dev libssl-dev
 
-      - name: Build and verify all profiles
+      - name: Build Tailscale and supervisor
+        if: steps.userspace.outputs.cache-hit != 'true'
+        run: ./scripts/build.sh --all --step userspace
+
+      - name: Build kernel modules
+        if: steps.kernel.outputs.cache-hit != 'true'
+        run: JOBS=$(nproc) ./scripts/build.sh --all --step kernel
+
+      - name: Verify binaries and package all profiles
         run: |
-          JOBS=$(nproc) ./scripts/build.sh --all
+          ./scripts/build.sh --all --step package
           cmp install.sh out/dist/install.sh
           cd out/dist
           sha256sum -c SHA256SUMS

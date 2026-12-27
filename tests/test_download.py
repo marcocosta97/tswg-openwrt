@@ -140,6 +140,17 @@ exit "$rc"
         with self.assertRaises(ValueError):
             load_target(t['name'], self.root)
 
+    def test_profile_keys(self):
+        target = self.packages[0][0]
+        keys = release.profile_keys([target])
+        self.assertEqual(keys, release.profile_keys([dict(target, asset='new', revision=2)]))
+        for field, component in [('module_sha256', 'kernel'), ('config_sha256', 'kernel'),
+                                 ('agent_sha256', 'userspace'), ('go_options', 'userspace')]:
+            changed = release.profile_keys([dict(target, **{field: 'changed'})])
+            self.assertEqual([k for k in keys if keys[k] != changed[k]], [component])
+        more = release.profile_keys([target, self.packages[1][0]])
+        self.assertTrue(all(more[k] != keys[k] for k in keys))
+
     def test_shared_userspace(self):
         targets = [t for t, _ in self.packages]
         def compile_once(t, ts, path, env):
