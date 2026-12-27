@@ -37,6 +37,8 @@ The installer currently supports only the firmware build listed below. Pull requ
 
 1. **Connect over your LAN.** Open an SSH session as root using the router’s local IP address. Keep physical access to the router. An existing kill switch may block Internet access while Tailscale is off.
 
+   If you use gl-tailscale-fix, disable its kill switches before turning off Tailscale. You can re-enable them once the tunnel is working.
+
 2. **Turn off Tailscale** in the GL.iNet panel. Keep LAN sharing, WAN sharing and exit node advertising off. You can still use another device as an exit node.
 
 3. **Install and enable tswg.** Run the installer on the router and review the summary before confirming.
@@ -135,6 +137,8 @@ Compare the saved file’s SHA-256 with the value in `original.txt`. Keep any au
 </details>
 
 ## Removal
+
+Disable any active kill switches before turning off Tailscale. Otherwise, LAN clients may lose Internet access and the controls may become unavailable until Tailscale is enabled again.
 
 - **Pause the tunnel** by turning Tailscale off in GL.iNet. Turn it back on to resume with the same provider.
 - **Restore stock or Admon** with Tailscale off. Run `tswg disable` and `tswg status`. Check for `provider=original` and `boot=off` before restarting Tailscale in GL.iNet. If the original checksum changed, check for an update first.
