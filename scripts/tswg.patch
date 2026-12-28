@@ -401,8 +401,6 @@ SPDX-License-Identifier: BSD-3-Clause
 +	k.bridge = pc.(*net.UDPConn)
 +	k.kernelPort.Store(uint32(ms.LocalPort()))
 +
-+	ms.SetKernelSocketHook(k.setSocket)
-+
 +	link, err := netlink.LinkByName(k.ifname)
 +	if err == nil {
 +		err = netlink.LinkSetUp(link)
@@ -431,6 +429,7 @@ SPDX-License-Identifier: BSD-3-Clause
 +	}
 +	tun.SetOutboundInjectHook(k.sendIPPacket)
 +
++	ms.SetKernelSocketHook(k.setSocket)
 +	k.ctx, k.cancel = context.WithCancel(context.Background())
 +	go k.readBridge()
 +	go k.readTSMP4(tun)
@@ -449,6 +448,7 @@ SPDX-License-Identifier: BSD-3-Clause
 +	if k.cancel == nil {
 +		return nil // never started
 +	}
++	k.ms.SetKernelSocketHook(nil)
 +	k.cancel()
 +	k.bridge.Close()
 +	k.ipSocks.close()
@@ -1497,7 +1497,7 @@ SPDX-License-Identifier: BSD-3-Clause
  // resetLocked clears all the endpoint's p2p state, reverting it to a
 --- /dev/null
 +++ b/wgengine/magicsock/kernel.go
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,250 @@
 +// Copyright (c) Tailscale Inc & contributors
 +// SPDX-License-Identifier: BSD-3-Clause
 +
@@ -1533,10 +1533,14 @@ SPDX-License-Identifier: BSD-3-Clause
 +// of magicsock's first UDP socket for each network ("udp4" or "udp6"), now
 +// for the current sockets and again each time a socket is (re)bound, so
 +// that fn can share the socket with the tswg kernel module. The fd is only
-+// valid during the call. fn must not call back into the Conn.
++// valid during the call. fn must not call back into the Conn. Pass nil to detach.
 +func (c *Conn) SetKernelSocketHook(fn func(network string, fd uintptr) error) {
 +	f := kernelSocketHookFunc(fn)
-+	c.kernelSocketHook.Store(&f)
++	if fn == nil {
++		c.kernelSocketHook.Store(nil)
++	} else {
++		c.kernelSocketHook.Store(&f)
++	}
 +	for _, x := range []struct {
 +		ruc     *RebindingUDPConn
 +		network string
@@ -1550,16 +1554,35 @@ SPDX-License-Identifier: BSD-3-Clause
 +// runKernelSocketHookLocked calls the kernel socket hook, if any, with
 +// ruc's first socket. ruc.mu must be held.
 +func (c *Conn) runKernelSocketHookLocked(ruc *RebindingUDPConn, network string) {
++	c.shareKernelSocketLocked(ruc, network, 250*time.Millisecond)
++}
++
++// Keep the UDP listener alive for discovery. Only retry the failed handoff,
++// never a saved descriptor (which may already belong to another socket).
++func (c *Conn) shareKernelSocketLocked(ruc *RebindingUDPConn, network string, delay time.Duration) {
++	ruc.cancelKernelRetryLocked()
 +	fn := c.kernelSocketHook.Load()
-+	if fn == nil || ruc.group.bound == 0 {
++	if fn == nil || ruc.group.bound == 0 || c.closing.Load() {
 +		return
 +	}
 +	err := sockopts.ControlEach(ruc.group.conns[:1], func(fd uintptr) error {
 +		return (*fn)(network, fd)
 +	})
-+	if err != nil {
-+		c.logf("magicsock: kernel socket hook for %s: %v", network, err)
++	if err == nil {
++		return
 +	}
++	c.logf("magicsock: kernel socket hook for %s: %v (retry in %v)", network, err, delay)
++	var retry *time.Timer
++	retry = time.AfterFunc(delay, func() {
++		ruc.mu.Lock()
++		defer ruc.mu.Unlock()
++		// A close, rebind or new hook invalidates a pending callback.
++		if ruc.kernelRetry != retry || c.kernelSocketHook.Load() != fn {
++			return
++		}
++		c.shareKernelSocketLocked(ruc, network, min(2*delay, 30*time.Second))
++	})
++	ruc.kernelRetry = retry
 +}
 +
 +var errUnknownPeer = errors.New("magicsock: unknown peer")
@@ -1874,17 +1897,64 @@ SPDX-License-Identifier: BSD-3-Clause
  	delete(m.byNodeKey, ep.publicKey)
  	if was, ok := m.byNodeID[ep.nodeID]; ok && was.ep == ep {
  		delete(m.byNodeID, ep.nodeID)
+--- a/wgengine/magicsock/rebinding_conn.go
++++ b/wgengine/magicsock/rebinding_conn.go
+@@ -9,6 +9,7 @@
+ 	"net"
+ 	"net/netip"
+ 	"sync/atomic"
++	"time"
+ 
+ 	"tailscale.com/control/controlknobs"
+ 	"tailscale.com/net/batching"
+@@ -44,9 +45,10 @@
+ 	// Neither is expected to be less than one member, sockets are bound on creation.
+ 	groupAtomic atomic.Pointer[socketGroup]
+ 
+-	mu    syncs.Mutex // held while changing group (and groupAtomic)
+-	group socketGroup
+-	port  uint16
++	mu          syncs.Mutex // held while changing group (and groupAtomic)
++	group       socketGroup
++	port        uint16
++	kernelRetry *time.Timer // guarded by mu
+ }
+ 
+ // setConnLocked sets the provided [nettype.PacketConn]s. It should be called only
+@@ -207,7 +209,15 @@
+ 	return c.closeLocked()
+ }
+ 
++func (c *RebindingUDPConn) cancelKernelRetryLocked() {
++	if c.kernelRetry != nil {
++		c.kernelRetry.Stop()
++		c.kernelRetry = nil
++	}
++}
++
+ func (c *RebindingUDPConn) closeLocked() error {
++	c.cancelKernelRetryLocked()
+ 	c.port = 0
+ 	var errs []error
+ 	for sock, pconn := range c.group.conns {
 --- a/wgengine/magicsock/reuseport_test.go
 +++ b/wgengine/magicsock/reuseport_test.go
-@@ -11,6 +11,7 @@
+@@ -6,11 +6,14 @@
+ package magicsock
+ 
+ import (
++	"errors"
+ 	"net"
+ 	"slices"
  	"testing"
++	"time"
  
  	"tailscale.com/tstest"
 +	"tailscale.com/types/key"
  	"tailscale.com/types/nettype"
  )
  
-@@ -49,11 +50,13 @@
+@@ -49,11 +52,13 @@
  		name     string
  		sockets  int
  		listener nettype.PacketListener
@@ -1898,7 +1968,7 @@ SPDX-License-Identifier: BSD-3-Clause
  		{name: "no-reuseport", sockets: 4, noReuse: true},
  	} {
  		t.Run(tt.name, func(t *testing.T) {
-@@ -62,11 +65,20 @@
+@@ -62,11 +67,20 @@
  			}
  			c, _ := newTestConnAndRegistry(t, func(o *Options) {
  				o.UDPSockets = tt.sockets
@@ -1919,6 +1989,78 @@ SPDX-License-Identifier: BSD-3-Clause
  			}
  			if _, _, err := c.bind.Open(0); err != nil {
  				t.Fatal(err)
+@@ -78,3 +92,71 @@
+ 		})
+ 	}
+ }
++
++func TestTSWGSocketRetry(t *testing.T) {
++	c, _ := newTestConnAndRegistry(t, func(o *Options) {
++		o.KernelWGRecv = func(key.NodePublic, []byte) {}
++	})
++	calls := make(chan bool, 8)
++	count := 0 // UDP4 calls run under pconn4.mu.
++	c.SetKernelSocketHook(func(network string, fd uintptr) error {
++		if network != "udp4" {
++			return nil
++		}
++		count++
++		fail := count%2 == 1
++		calls <- fail
++		if fail {
++			return errors.New("test transient failure")
++		}
++		return nil
++	})
++	for i := 0; i < 2; i++ {
++		if i == 1 {
++			c.Rebind()
++		}
++		for _, want := range []bool{true, false} {
++			select {
++			case got := <-calls:
++				if got != want {
++					t.Fatalf("failure=%v, want %v", got, want)
++				}
++			case <-time.After(2 * time.Second):
++				t.Fatalf("retry timed out at iteration %d", i)
++			}
++		}
++	}
++}
++
++func TestTSWGSocketRetryCanceled(t *testing.T) {
++	for _, action := range []string{"detach", "rebind", "close"} {
++		t.Run(action, func(t *testing.T) {
++			c, _ := newTestConnAndRegistry(t, func(o *Options) { o.KernelWGRecv = func(key.NodePublic, []byte) {} })
++			calls := make(chan struct{}, 8)
++			c.SetKernelSocketHook(func(network string, fd uintptr) error {
++				if network != "udp4" {
++					return nil
++				}
++				calls <- struct{}{}
++				if len(calls) == 1 {
++					return errors.New("test transient failure")
++				}
++				return nil
++			})
++			want := 1
++			switch action {
++			case "detach":
++				c.SetKernelSocketHook(nil)
++			case "rebind":
++				c.Rebind()
++				want = 2
++			case "close":
++				c.Close()
++			}
++			time.Sleep(400 * time.Millisecond)
++			if got := len(calls); got != want {
++				t.Fatalf("calls=%d, want %d", got, want)
++			}
++		})
++	}
++}
 --- a/wgengine/router/osrouter/router_linux.go
 +++ b/wgengine/router/osrouter/router_linux.go
 @@ -65,6 +65,7 @@
