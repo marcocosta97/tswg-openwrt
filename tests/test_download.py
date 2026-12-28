@@ -143,7 +143,7 @@ exit "$rc"
     def test_profile_keys(self):
         target = self.packages[0][0]
         keys = release.profile_keys([target])
-        self.assertEqual(keys, release.profile_keys([dict(target, asset='new', revision=2)]))
+        self.assertEqual(keys, release.profile_keys([dict(target, asset='new', revision=2, update_kib=42000, flash_kib=57000, ram_kib=36000)]))
         for field, component in [('module_sha256', 'kernel'), ('config_sha256', 'kernel'),
                                  ('agent_sha256', 'userspace'), ('go_options', 'userspace')]:
             changed = release.profile_keys([dict(target, **{field: 'changed'})])
