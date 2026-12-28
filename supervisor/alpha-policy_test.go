@@ -295,3 +295,15 @@ func TestSelectedExit(t *testing.T) {
 	dev.Peers = append(dev.Peers, tswg.Peer{PublicKey: key.NewNode().Public(), AllowedIPs: p.AllowedIPs[3:]})
 	check(false)
 }
+
+func TestFirewallFingerprint(t *testing.T) {
+	const rules = "table inet tswg_alpha {\n\tset live {\n\t}\n\tchain inbound { counter drop }\n}\n"
+	live := strings.Replace(rules, "live {", "live {\n\t\telements = { \"tailscale0\" expires 3s }", 1)
+	want := fingerprint([]byte(rules))
+	if fingerprint([]byte(live)) != want {
+		t.Fatal("lease renewal changed the policy fingerprint")
+	}
+	if fingerprint([]byte(strings.Replace(live, "counter drop", "", 1))) == want {
+		t.Fatal("missing rule went undetected")
+	}
+}

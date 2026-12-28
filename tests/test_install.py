@@ -41,7 +41,12 @@ esac''',
     "-4 rule del "*) shift 3; test "$(cat "$R/rule")" = "$*"; rm "$R/rule" ;;
     *) test -e "$R/sys/class/net/tailscale0" && echo tswg ;;
 esac''',
-    'flock': ':', 'nft': 'exit 1', 'pidof': 'exit 1',
+    'flock': ':', 'nft': '''case "$*" in
+    "list tables") if test -f "$R/table"; then echo 'table inet tswg_alpha'; fi ;;
+    "-s -n list table inet tswg_alpha") cat "$R/table" ;;
+    "delete table inet tswg_alpha") test ! -e "$R/fail-delete" && rm "$R/table" ;;
+    *) exit 1 ;;
+esac''', 'pidof': 'exit 1',
     'timeout': 'shift; exec "$@"',
     'mount': '''mv "$4" "$R/covered"
 ln "$3" "$4"
@@ -266,6 +271,44 @@ exec /usr/bin/awk "$@"
         self.assertFalse((self.base / '.original').exists())
         self.call(self.cli, 'uninstall')
         self.assertFalse((self.root / 'etc/tswg').exists())
+
+    def test_firewall_state(self):
+        self.call(self.pkg, 'install', '--yes')
+        self.call(self.cli, 'enable')
+        stopped = self.call(self.cli, 'status')
+        self.assertIn(f'package={build.TAG}\nprofile=gl-mg1300/1087', stopped)
+        self.assertIn('firewall=inactive', stopped)
+        link = self.put('sys/class/net/tailscale0')
+        self.assertIn('grants=unknown', self.call(self.cli, 'status'))
+        rules = 'table inet tswg_alpha {\n chain inbound { counter drop }\n}\n'
+        digest = sha256(rules.encode()).hexdigest()
+        state = self.put('var/run/tswg.firewall', digest + ' live\n')
+        table = self.put('table', rules)
+        self.assertIn('grants=closed', self.call(self.cli, 'status'))
+        live = rules.replace(' chain', ' elements = { "tailscale0" }\n chain')
+        table.write_text(live)
+        self.assertIn('grants=live', self.call(self.cli, 'status'))
+        state.write_text(digest + ' control\n')
+        self.assertIn('grants=control', self.call(self.cli, 'status'))
+        table.write_text(live.replace('counter drop', ''))
+        self.assertIn('firewall=unknown', self.call(self.cli, 'status'))
+        link.unlink()
+        self.assertIn('Unrecognized', self.call(self.cli, 'uninstall', ok=False))
+        self.assertTrue(table.exists())
+        state.unlink()
+        self.assertIn('firewall=unknown', self.call(self.cli, 'status'))
+        state.write_text(digest + ' live\n')
+        table.write_text(live)
+        self.assertIn('firewall=stale\ngrants=inactive', self.call(self.cli, 'status'))
+        table.write_text(rules)
+        block = self.put('fail-delete')
+        self.call(self.cli, 'disable', ok=False)
+        self.assertIn('provider=alpha\nboot=on', self.call(self.cli, 'status'))
+        block.unlink()
+        self.call(self.cli, 'disable')
+        self.assertFalse(table.exists())
+        self.assertFalse(state.exists())
+        self.call(self.cli, 'enable')
 
     def test_lifecycle(self):
         self.put('etc/tswg/.alpha-1087')

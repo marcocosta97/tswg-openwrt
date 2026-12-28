@@ -63,6 +63,46 @@ release() {
         fi
     done
 }
+# Match the supervisor's stateless snapshot, excluding the expiring element.
+fw_state=/var/run/tswg.firewall
+verify_table() {
+    test -f "$fw_state" && read -r expected kind < "$fw_state" || return 1
+    table=$(nft -s -n list table inet tswg_alpha) || return 1
+    digest=$(printf '%s\n' "$table" | sed '/^[[:space:]]*elements = /d' | sha256sum) || return 1
+    test "${digest%% *}" = "$expected"
+}
+firewall_status() {
+    if ! verify_table 2>/dev/null; then
+        echo firewall=unknown
+        echo grants=unknown
+        return
+    elif test ! -e /sys/class/net/tailscale0; then
+        echo firewall=stale
+        echo grants=inactive
+        return
+    fi
+    echo firewall=verified
+    if printf '%s\n' "$table" | grep -q 'elements = .*"tailscale0"'; then
+        case "$kind" in
+            live|control) echo "grants=$kind" ;;
+            *) echo grants=unknown ;;
+        esac
+    else
+        echo grants=closed
+    fi
+}
+table_present() {
+    tables=$(nft list tables) || fail 'Cannot inspect firewall tables'
+    printf '%s\n' "$tables" | grep -qx 'table inet tswg_alpha'
+}
+clear_firewall() {
+    if table_present; then
+        verify_table || fail 'Unrecognized tswg firewall state. Inspect before switching providers.'
+        nft delete table inet tswg_alpha || fail 'Cannot remove tswg firewall table'
+        if table_present; then fail 'tswg firewall table still present'; fi
+    fi
+    rm -f "$fw_state" "$fw_state.new"
+}
 attach() {
     if ours; then test -e /sys/module/tswg; return; fi
     check_board
@@ -74,7 +114,7 @@ attach() {
     test -f /etc/tswg/@MARKER@ && test ! -L /etc/tswg/@MARKER@ || fail 'Missing identity marker'
     check_files
     idle
-    if nft list tables | grep -qw tswg_alpha; then fail 'Stale firewall table'; fi
+    if table_present; then fail 'Stale firewall table'; fi
     # Preserve the pre-enable baseline across boots and avoid hashing flash twice.
     if test "$1" = enable || test ! -s "$base/.original"; then record_original; fi
     trap 'if ! mounted; then release; fi' EXIT
@@ -98,10 +138,9 @@ attach() {
 }
 detach() {
     idle
-    if mounted; then
-        ours || fail 'Refusing to detach a foreign mount'
-        umount "$daemon"
-    fi
+    if mounted; then ours || fail 'Refusing to detach a foreign mount'; fi
+    clear_firewall
+    if mounted; then umount "$daemon"; fi
     verify_original
     release
 }
@@ -119,6 +158,8 @@ exec 9>/var/run/tswg-admin.lock
 flock -w 3 9 || fail 'Transition in progress'
 case "$1" in
     status)
+        echo package=@TAG@
+        echo profile=@NAME@
         if ours; then echo 'provider=alpha'; elif mounted; then echo 'provider=unknown'; else echo 'provider=original'; fi
         if test -L "$boot"; then echo boot=on; else echo boot=off; fi
         if test -f "$lan_file"; then
@@ -127,7 +168,12 @@ case "$1" in
         if ip -d link show tailscale0 2>/dev/null | grep -qw tswg; then
             echo path=kernel
         elif test -e /sys/class/net/tailscale0; then echo path=other; else echo path=stopped; fi
-        if nft list set inet tswg_alpha live 2>/dev/null | grep -qw tailscale0; then echo grants=live; else echo grants=closed; fi ;;
+        if test -e /sys/class/net/tailscale0 || test -f "$fw_state" || table_present; then
+            firewall_status
+        else
+            echo firewall=inactive
+            echo grants=inactive
+        fi ;;
     attach) attach boot ;;
     detach) detach ;;
     enable)
@@ -139,9 +185,9 @@ case "$1" in
         disabled
         if ! absent "$boot"; then
             test "$(readlink "$boot")" = ../init.d/tswg
-            rm "$boot"
         fi
         detach
+        if test -L "$boot"; then rm "$boot"; fi
         if test "$1" = uninstall; then
             test "$(readlink /usr/sbin/tswg)" = "$base/tswg"
             test "$(readlink /etc/init.d/tswg)" = "$base/init"

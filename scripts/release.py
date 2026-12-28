@@ -110,7 +110,8 @@ def compile_userspace(targets, out, cache):
         env = dict(os.environ, GOROOT=str(work / 'go'), PATH=str(work / 'go/bin') + ':' + os.environ['PATH'],
                    GOTOOLCHAIN='local', GOFLAGS='-mod=readonly', CGO_ENABLED='0')
         sup = ROOT / 'supervisor'
-        run('go', 'test', sup / 'alpha-policy.go', sup / 'alpha-policy_test.go', cwd=ts, env=env)
+        run('go', 'test', sup / 'alpha-policy.go', sup / 'alpha-supervisor_linux.go',
+            sup / 'alpha-policy_test.go', cwd=ts, env=env)
         run('go', 'test', '-run', '^(TestTSWG|TestUDPSockets)', './wgengine', './wgengine/magicsock',
             cwd=ts, env=env)
         built = {}

@@ -96,7 +96,7 @@ def render(target, name, **fields):
         fields['gl_hashes'] = '|'.join(pins.pop('/usr/bin/gl_tailscale'))
         for mod in target['crypto']:
             pins[f"/lib/modules/{target['kernel']}/{mod['module']}.ko"] = mod['sha256']
-        fields.update(key=detection(target), pins='\n'.join(f'{v}  {k}' for k, v in pins.items()),
+        fields.update(tag=TAG, key=detection(target), pins='\n'.join(f'{v}  {k}' for k, v in pins.items()),
                       crypto_modules=' '.join(m['module'] + ':' + m['module'].replace('-', '_')
                                               for m in target['crypto']),
                       release_modules=' '.join(m['module'].replace('-', '_') for m in

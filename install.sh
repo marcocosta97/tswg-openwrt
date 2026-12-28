@@ -55,7 +55,7 @@ select_package() {
         asset=$file
         digest=$sum
     done <<'TARGETS'
-gl-mg1300/1087 mango-1087-alpha4.run 49aa33b3c8193023a7a21a11cf816c1b3a3ac72c7b871cf13cf45dfed1055628 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
+gl-mg1300/1087 mango-1087-alpha4.run 17648d51b1bbccf4839ff10649ef1d7dea175eaf0512f77c2abb6412f694fa67 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
 TARGETS
     case "$count" in
         1) ;;

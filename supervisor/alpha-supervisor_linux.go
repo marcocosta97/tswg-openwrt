@@ -6,12 +6,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
-
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
-
 	"runtime"
 	"strings"
 	"syscall"
@@ -47,13 +49,77 @@ table inet tswg_alpha {
 }
 `
 
-func nft(batch string) error {
+const (
+	firewallState = "/var/run/tswg.firewall"
+	inspect       = "list table inet tswg_alpha\n"
+	renew         = "add element inet tswg_alpha live { \"tailscale0\" }\n"
+	check         = "delete element inet tswg_alpha live { \"tailscale0\" }\n"
+)
+
+// Exclude counters (-s) and the expiring element from the fingerprint.
+// package/tswg.sh also checks it before removing a leftover table.
+func fingerprint(table []byte) string {
+	h := sha256.New()
+	for line := range bytes.Lines(table) {
+		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("elements = ")) {
+			h.Write(line)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func nftBatch(batch string, inspectTable bool) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	c := exec.CommandContext(ctx, "/usr/sbin/nft", "-f", "-")
+	if inspectTable {
+		batch = inspect + batch
+	}
+	c := exec.CommandContext(ctx, "/usr/sbin/nft", "-s", "-n", "-f", "-")
 	c.Stdin = strings.NewReader(batch)
 	c.Stderr = os.Stderr
-	return c.Run()
+	if !inspectTable {
+		return "", c.Run()
+	}
+	out, err := c.Output()
+	if err != nil {
+		return "", err
+	}
+	if !bytes.Contains(out, []byte("chain inbound {")) || !bytes.Contains(out, []byte("chain forward {")) || !bytes.Contains(out, []byte("chain grants {")) {
+		return "", errors.New("incomplete tswg firewall")
+	}
+	return fingerprint(out), nil
+}
+
+func nft(batch string) error {
+	_, err := nftBatch(batch, false)
+	return err
+}
+
+func installPolicy(rules string) (string, error) {
+	batch := barrier
+	if rules != "" {
+		batch += rules + renew
+	}
+	if err := nft(batch); err != nil {
+		return "", err
+	}
+	return recordPolicy(rules)
+}
+
+// nft lists the pre-transaction view. Capture the committed state separately.
+func recordPolicy(rules string) (string, error) {
+	digest, err := nftBatch("", true)
+	if err != nil {
+		return "", err
+	}
+	kind := "control"
+	if strings.Contains(rules, " dport ") {
+		kind = "live"
+	}
+	if err := os.WriteFile(firewallState+".new", []byte(digest+" "+kind+"\n"), 0600); err != nil {
+		return "", err
+	}
+	return digest, os.Rename(firewallState+".new", firewallState)
 }
 
 func kernelDevice() *tswg.Device {
@@ -80,9 +146,16 @@ func runDaemon(ctx context.Context, peer, daemon string, args []string) error {
 			if os.IsNotExist(mainErr) && os.IsNotExist(svcErr) {
 				if err := nft("delete table inet tswg_alpha\n"); err != nil {
 					log.Print(err)
+				} else {
+					_ = os.Remove(firewallState)
+					_ = os.Remove(firewallState + ".new")
 				}
 			}
 		}()
+	}
+	digest, err := recordPolicy("")
+	if err != nil {
+		return err
 	}
 	// Pdeathsig follows the Linux parent thread.
 	runtime.LockOSThread()
@@ -107,8 +180,7 @@ func runDaemon(ctx context.Context, peer, daemon string, args []string) error {
 		}
 	}()
 	client := &local.Client{Socket: "/var/run/tailscale/tailscaled.sock", UseSocketOnly: true, OmitAuth: true}
-	const renew = "add element inet tswg_alpha live { \"tailscale0\" }\n"
-	const check = "delete element inet tswg_alpha live { \"tailscale0\" }\n"
+	lastAudit := time.Now()
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
 	var previous, reason string
@@ -132,24 +204,37 @@ func runDaemon(ctx context.Context, peer, daemon string, args []string) error {
 			log.Print("tswg: ", message)
 			reason = message
 		}
-		var batch string
 		if rules != previous {
-			batch = "flush chain inet tswg_alpha grants\n" + rules
-		}
-		if previous != "" {
-			batch += check
-		}
-		if rules != "" {
-			batch += renew
-		}
-		if batch == "" {
-			batch = "list chain inet tswg_alpha inbound\n"
-		}
-		if err := nft(batch); err != nil {
-			return err
-		}
-		if rules != previous {
+			digest, err = installPolicy(rules)
+			if err != nil {
+				return err
+			}
+			lastAudit = time.Now()
 			log.Printf("tswg: installed %d inbound rules", strings.Count(rules, "\n"))
+		} else {
+			// Reuse the lease renewal process. No additional timer or listener.
+			audit := time.Since(lastAudit) >= 3*time.Second
+			var batch string
+			if rules != "" {
+				batch = check + renew
+			} else if !audit {
+				continue
+			}
+			got, checkErr := nftBatch(batch, audit)
+			if checkErr == nil && audit && got != digest {
+				checkErr = errors.New("firewall rules changed")
+			}
+			if checkErr != nil {
+				log.Printf("tswg: %v, restoring closed policy", checkErr)
+				digest, err = installPolicy("")
+				if err != nil {
+					return err
+				}
+				rules = ""
+			}
+			if audit {
+				lastAudit = time.Now()
+			}
 		}
 		previous = rules
 	}
