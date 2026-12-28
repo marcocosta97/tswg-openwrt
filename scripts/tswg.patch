@@ -223,7 +223,7 @@ SPDX-License-Identifier: BSD-3-Clause
  // snat does SNAT on p if the destination address requires a different source address.
 --- /dev/null
 +++ b/wgengine/kerneldp_linux.go
-@@ -0,0 +1,892 @@
+@@ -0,0 +1,858 @@
 +// Copyright (c) Tailscale Inc & contributors
 +// SPDX-License-Identifier: BSD-3-Clause
 +
@@ -241,6 +241,7 @@ SPDX-License-Identifier: BSD-3-Clause
 +	"sync"
 +	"sync/atomic"
 +	"syscall"
++	"time"
 +
 +	"github.com/tailscale/netlink"
 +	"golang.org/x/sys/unix"
@@ -303,7 +304,11 @@ SPDX-License-Identifier: BSD-3-Clause
 +	kernelPort atomic.Uint32
 +
 +	nlMu sync.Mutex // serializes use of nl
-+	nl   *tswg.Client
++	nl   interface {
++		ConfigureDevice(string, tswg.Config) error
++		Device(string) (*tswg.Device, error)
++		Close() error
++	}
 +
 +	events *tswg.EventConn // set by start
 +
@@ -512,9 +517,7 @@ SPDX-License-Identifier: BSD-3-Clause
 +	k.kickReconcile()
 +}
 +
-+// setPeerByIPFunc sets the function that returns the peer that owns an IP
-+// address now, which syncPeerSet uses to turn a key rotation's removal of
-+// the old key into a rename.
++// setPeerByIPFunc lets incremental updates detect a change of node key.
 +func (k *kernelDataplane) setPeerByIPFunc(fn func(netip.Addr) (key.NodePublic, bool)) {
 +	if fn == nil {
 +		k.peerByIPFn.Store(nil)
@@ -693,11 +696,21 @@ SPDX-License-Identifier: BSD-3-Clause
 +
 +func (k *kernelDataplane) reconcileLoop() {
 +	defer close(k.done)
++	var retry time.Duration
 +	for {
-+		select {
-+		case <-k.ctx.Done():
-+			return
-+		case <-k.kick:
++		if retry == 0 {
++			select {
++			case <-k.ctx.Done():
++				return
++			case <-k.kick:
++			}
++		} else {
++			// Back off even if new events arrive while netlink is unavailable.
++			select {
++			case <-k.ctx.Done():
++				return
++			case <-time.After(retry):
++			}
 +		}
 +		k.mu.Lock()
 +		full := k.wantFullSync
@@ -705,27 +718,33 @@ SPDX-License-Identifier: BSD-3-Clause
 +		k.wantFullSync, k.dirtyPaths, k.pendingClears, k.dirtyConfigs = false, nil, nil, nil
 +		k.mu.Unlock()
 +
-+		if full {
-+			if err := k.fullSync(); err != nil {
-+				k.logf("syncing peers: %v", err)
-+			}
-+			dirty, configs = nil, nil // a full sync also updates every peer
++		var err error
++		if full || retry != 0 {
++			err = k.fullSync(retry != 0)
++			dirty = nil
++		} else if len(configs) > 0 {
++			err = k.syncPeerSet(configs)
 +		}
-+		if len(configs) > 0 {
-+			if err := k.syncPeerSet(configs); err != nil {
-+				k.logf("syncing peers: %v", err)
-+			}
++		if err == nil && (len(dirty) > 0 || len(clears) > 0) {
++			err = k.updatePeers(dirty, clears)
 +		}
-+		if len(dirty) > 0 || len(clears) > 0 {
-+			if err := k.updatePeers(dirty, clears); err != nil {
-+				k.logf("updating peers: %v", err)
-+			}
++		if err == nil {
++			retry = 0
++			continue
 +		}
++		if len(clears) != 0 {
++			k.mu.Lock()
++			k.pendingClears.Make()
++			k.pendingClears.AddSet(clears)
++			k.mu.Unlock()
++		}
++		retry = min(max(250*time.Millisecond, 2*retry), 8*time.Second)
++		k.logf("syncing peers: %v; retrying in %v", err, retry)
 +	}
 +}
 +
 +// fullSync pushes the desired private key and peers to the kernel.
-+func (k *kernelDataplane) fullSync() error {
++func (k *kernelDataplane) fullSync(recovering bool) error {
 +	fn := k.peerConfigFn.Load()
 +	if fn == nil {
 +		return nil // no config source yet
@@ -734,84 +753,64 @@ SPDX-License-Identifier: BSD-3-Clause
 +	// Compute the desired peers without holding k.mu, since the config
 +	// source takes LocalBackend locks.
 +	paths := k.ms.KernelPeerPaths()
-+	type want struct {
-+		pk   key.NodePublic
-+		st   kernelPeerState
-+		conf wgcfg.PeerConfig
-+	}
-+	wants := make([]want, 0, len(paths))
++	desired := make(map[key.NodePublic]kernelPeerState, len(paths))
 +	for _, p := range paths {
 +		conf, ok := (*fn)(p.Key)
 +		if !ok {
 +			continue
 +		}
-+		wants = append(wants, want{pk: p.Key, conf: conf, st: wantKernelPeerState(p, conf)})
++		desired[p.Key] = wantKernelPeerState(p, conf)
 +	}
 +
++	// A rejected batch may have been partially applied. Re-read membership
++	// and replay desired records, including settings absent from a dump.
++	var actual *tswg.Device
++	if recovering {
++		var err error
++		actual, err = k.device()
++		if err != nil {
++			return err
++		}
++	}
 +	k.mu.Lock()
 +	var cfg tswg.Config
 +	// Remember the key we push, not k.privKey after: setPrivateKey can
 +	// change it while we push, and then it would look pushed when it isn't.
 +	pushPriv := k.privKey
-+	if !pushPriv.Equal(k.pushedPriv) {
++	if !pushPriv.Equal(k.pushedPriv) || actual != nil && !pushPriv.Equal(actual.PrivateKey) {
 +		cfg.PrivateKey = &pushPriv
 +	}
-+	desired := make(map[key.NodePublic]kernelPeerState, len(wants))
-+	added := map[netip.Addr]key.NodePublic{} // new peers, by peerAddr
-+	var peers []tswg.PeerConfig
-+	for _, w := range wants {
-+		w.st.endpoint = k.endpointLocked(w.pk, w.st.endpoint)
-+		desired[w.pk] = w.st
-+		old, ok := k.pushed[w.pk]
-+		if ok && old.equal(w.st) {
++	// The 5.10 module cannot rename peers. Retire obsolete owners before
++	// assigning their routes to a replacement, even across batch boundaries.
++	remove := func(pk key.NodePublic) {
++		if _, ok := desired[pk]; !ok {
++			cfg.Peers = append(cfg.Peers, tswg.PeerConfig{PublicKey: pk, Remove: true})
++		}
++	}
++	if actual != nil {
++		for _, p := range actual.Peers {
++			remove(p.PublicKey)
++		}
++	} else {
++		for pk := range k.pushed {
++			remove(pk)
++		}
++	}
++	for pk, st := range desired {
++		st.endpoint = k.endpointLocked(pk, st.endpoint)
++		desired[pk] = st
++		if old, ok := k.pushed[pk]; actual == nil && ok && old.equal(st) {
 +			continue
 +		}
-+		if a, hasAddr := w.st.peerAddr(); !ok && hasAddr {
-+			added[a] = w.pk
-+		}
-+		peers = append(peers, w.st.peerConfig(w.pk))
-+	}
-+	// A removed peer whose Tailscale IP a new one has rotated its key:
-+	// rename it in the kernel rather than removing it and adding the new
-+	// one; see syncPeerSet.
-+	renamed := set.Set[key.NodePublic]{}
-+	var renames []tswg.PeerConfig
-+	for pk, st := range k.pushed {
-+		if _, ok := desired[pk]; ok {
-+			continue
-+		}
-+		if a, ok := st.peerAddr(); ok {
-+			if npk, ok := added[a]; ok {
-+				k.logf("peer %v rotated its key to %v", pk.ShortString(), npk.ShortString())
-+				pc := desired[npk].peerConfig(npk)
-+				pc.PublicKey, pc.UpdateOnly, pc.NewPublicKey = pk, true, &npk
-+				renames = append(renames, pc)
-+				renamed.Add(npk)
-+				continue
-+			}
-+		}
-+		peers = append(peers, tswg.PeerConfig{PublicKey: pk, Remove: true})
-+	}
-+	if len(renames) > 0 {
-+		peers = slices.DeleteFunc(peers, func(p tswg.PeerConfig) bool {
-+			return !p.Remove && renamed.Contains(p.PublicKey)
-+		})
-+		peers = append(renames, peers...)
++		cfg.Peers = append(cfg.Peers, st.peerConfig(pk))
 +	}
 +	k.mu.Unlock()
 +
-+	if cfg.PrivateKey == nil && len(peers) == 0 {
++	if cfg.PrivateKey == nil && len(cfg.Peers) == 0 && !recovering {
 +		return nil
 +	}
-+	// Push the changes, in chunks.
-+	for first := true; first || len(peers) > 0; first = false {
-+		n := min(len(peers), kernelMaxPeersPerMessage)
-+		cfg.Peers = peers[:n]
-+		peers = peers[n:]
-+		if err := k.configure(cfg); err != nil {
-+			return err
-+		}
-+		cfg.PrivateKey = nil
++	if err := k.apply(cfg); err != nil {
++		return err
 +	}
 +	k.mu.Lock()
 +	k.pushedPriv = pushPriv
@@ -861,13 +860,8 @@ SPDX-License-Identifier: BSD-3-Clause
 +// all of them: each is wanted in the kernel if magicsock has it and the
 +// config source has a config for it. Its work is O(1) per peer.
 +//
-+// A peer that rotated its key comes as the removal of the old key and the
-+// addition of the new, in either order, perhaps in different calls. Doing
-+// them as such would drop the peer's traffic in between, so they're one
-+// atomic rename in the kernel (tswg.PeerConfig.NewPublicKey) instead,
-+// matched by the peer's Tailscale IP (see peerAddr): an addition whose IP
-+// a no-longer-wanted peer has renames that one, and a removal whose IP a
-+// new peer has now (by peerByIPFn) renames it to that one.
++// A rotation can arrive as either notification first. Reconcile both
++// owners from the same snapshot on that rare path.
 +func (k *kernelDataplane) syncPeerSet(pks set.Set[key.NodePublic]) error {
 +	fn := k.peerConfigFn.Load()
 +	if fn == nil {
@@ -886,85 +880,43 @@ SPDX-License-Identifier: BSD-3-Clause
 +	var peers []tswg.PeerConfig
 +	for pk := range pks {
 +		st, want := wanted(pk)
-+		// For a rename, the other key and its wanted state; found
-+		// without k.mu, since the config source takes other locks.
-+		var from, to key.NodePublic
-+		var toState kernelPeerState
 +		k.mu.Lock()
-+		_, pushed := k.pushed[pk]
-+		if a, ok := st.peerAddr(); want && !pushed && ok {
-+			if owner, ok := k.ipOwner[a]; ok && owner != pk {
-+				from = owner
++		old, pushed := k.pushed[pk]
++		var owner key.NodePublic
++		if want {
++			if a, ok := st.peerAddr(); ok {
++				owner = k.ipOwner[a]
 +			}
++			st.endpoint = k.endpointLocked(pk, st.endpoint)
 +		}
-+		old := k.pushed[pk]
 +		k.mu.Unlock()
-+		if !from.IsZero() {
-+			if _, ok := wanted(from); ok {
-+				from = key.NodePublic{} // both wanted: not a rotation
++		if want {
++			if !owner.IsZero() && owner != pk {
++				return k.fullSync(false)
 +			}
-+		}
-+		if !want && pushed && byIP != nil {
-+			if a, ok := old.peerAddr(); ok {
-+				if np, ok := (*byIP)(a); ok && np != pk {
-+					if s, ok := wanted(np); ok {
-+						to, toState = np, s
-+					}
-+				}
-+			}
-+		}
-+
-+		k.mu.Lock()
-+		switch {
-+		case !from.IsZero(): // pk is the new key of pushed peer from
-+			if _, still := k.pushed[from]; !still {
-+				from = key.NodePublic{}
-+			}
-+		case !to.IsZero(): // pk is the old key of to, not yet pushed
-+			if _, already := k.pushed[to]; already {
-+				to = key.NodePublic{}
-+			}
-+		}
-+		switch {
-+		case !from.IsZero():
-+			st.endpoint = k.endpointLocked(pk, st.endpoint)
-+			k.logf("peer %v rotated its key to %v", from.ShortString(), pk.ShortString())
-+			pc := st.peerConfig(pk)
-+			pc.PublicKey, pc.UpdateOnly, pc.NewPublicKey = from, true, &pk
-+			peers = append(peers, pc)
-+			k.setPushedLocked(from, kernelPeerState{}, false)
-+			k.setPushedLocked(pk, st, true)
-+		case !to.IsZero():
-+			toState.endpoint = k.endpointLocked(to, toState.endpoint)
-+			k.logf("peer %v rotated its key to %v", pk.ShortString(), to.ShortString())
-+			pc := toState.peerConfig(to)
-+			pc.PublicKey, pc.UpdateOnly, pc.NewPublicKey = pk, true, &to
-+			peers = append(peers, pc)
-+			k.setPushedLocked(pk, kernelPeerState{}, false)
-+			k.setPushedLocked(to, toState, true)
-+		case want:
-+			st.endpoint = k.endpointLocked(pk, st.endpoint)
 +			if !pushed || !old.equal(st) {
 +				peers = append(peers, st.peerConfig(pk))
-+				k.setPushedLocked(pk, st, true)
 +			}
-+		case pushed:
++		} else if pushed {
++			if a, ok := old.peerAddr(); ok && byIP != nil {
++				if other, ok := (*byIP)(a); ok && other != pk {
++					return k.fullSync(false)
++				}
++			}
 +			peers = append(peers, tswg.PeerConfig{PublicKey: pk, Remove: true})
-+			k.setPushedLocked(pk, kernelPeerState{}, false)
 +		}
-+		k.mu.Unlock()
 +	}
-+	for len(peers) > 0 {
-+		n := min(len(peers), kernelMaxPeersPerMessage)
-+		if err := k.configure(tswg.Config{Peers: peers[:n]}); err != nil {
-+			// The kernel may now differ from k.pushed; the next full
-+			// sync puts it right.
-+			k.mu.Lock()
-+			k.wantFullSync = true
-+			k.mu.Unlock()
-+			return err
++	if err := k.apply(tswg.Config{Peers: peers}); err != nil {
++		return err
++	}
++	k.mu.Lock()
++	defer k.mu.Unlock()
++	for _, p := range peers {
++		if p.Remove {
++			k.setPushedLocked(p.PublicKey, kernelPeerState{}, false)
++			continue
 +		}
-+		peers = peers[n:]
++		k.setPushedLocked(p.PublicKey, kernelPeerState{endpoint: p.Endpoint, allowedIPs: p.AllowedIPs, psk: *p.PresharedKey, hybrid: *p.Hybrid}, true)
 +	}
 +	return nil
 +}
@@ -989,8 +941,6 @@ SPDX-License-Identifier: BSD-3-Clause
 +		}
 +		ep := k.endpointLocked(pk, path.Direct)
 +		changed := ep != st.endpoint
-+		st.endpoint = ep
-+		k.pushed[pk] = st
 +		k.mu.Unlock()
 +		clear := clears.Contains(pk)
 +		if !changed && !clear {
@@ -1013,23 +963,43 @@ SPDX-License-Identifier: BSD-3-Clause
 +			ClearSession: clear,
 +		})
 +	}
-+	for len(peers) > 0 {
-+		n := min(len(peers), kernelMaxPeersPerMessage)
-+		if err := k.configure(tswg.Config{Peers: peers[:n]}); err != nil {
-+			return err
-+		}
-+		peers = peers[n:]
++	if err := k.apply(tswg.Config{Peers: peers}); err != nil {
++		return err
 +	}
++	k.mu.Lock()
++	for _, p := range peers {
++		st := k.pushed[p.PublicKey]
++		st.endpoint = p.Endpoint
++		k.pushed[p.PublicKey] = st
++	}
++	k.mu.Unlock()
 +	if len(missing) > 0 {
 +		return k.syncPeerSet(set.Of(missing...))
 +	}
 +	return nil
 +}
 +
-+func (k *kernelDataplane) configure(cfg tswg.Config) error {
++// apply acknowledges all batches before callers publish their cache changes.
++func (k *kernelDataplane) apply(cfg tswg.Config) error {
++	peers := cfg.Peers
++	for cfg.PrivateKey != nil || len(peers) > 0 {
++		n := min(len(peers), kernelMaxPeersPerMessage)
++		cfg.Peers, peers = peers[:n], peers[n:]
++		k.nlMu.Lock()
++		err := k.nl.ConfigureDevice(k.ifname, cfg)
++		k.nlMu.Unlock()
++		if err != nil {
++			return err
++		}
++		cfg.PrivateKey = nil
++	}
++	return nil
++}
++
++func (k *kernelDataplane) device() (*tswg.Device, error) {
 +	k.nlMu.Lock()
 +	defer k.nlMu.Unlock()
-+	return k.nl.ConfigureDevice(k.ifname, cfg)
++	return k.nl.Device(k.ifname)
 +}
 +
 +// refreshListenPort records the kernel device's listen port, which is
@@ -1037,9 +1007,7 @@ SPDX-License-Identifier: BSD-3-Clause
 +// shared socket (which setSocket records), but if magicsock has no UDP
 +// socket, the kernel opens its own on a random port.
 +func (k *kernelDataplane) refreshListenPort() error {
-+	k.nlMu.Lock()
-+	d, err := k.nl.Device(k.ifname)
-+	k.nlMu.Unlock()
++	d, err := k.device()
 +	if err != nil {
 +		return err
 +	}
@@ -1098,9 +1066,7 @@ SPDX-License-Identifier: BSD-3-Clause
 +
 +// peerStatuses returns the kernel's per-peer status.
 +func (k *kernelDataplane) peerStatuses() []ipnstate.PeerStatusLite {
-+	k.nlMu.Lock()
-+	d, err := k.nl.Device(k.ifname)
-+	k.nlMu.Unlock()
++	d, err := k.device()
 +	if err != nil {
 +		k.logf("getting peer status: %v", err)
 +		return nil
@@ -1836,6 +1802,26 @@ SPDX-License-Identifier: BSD-3-Clause
  		return nil
  	}
  
+--- a/wgengine/magicsock/peermap.go
++++ b/wgengine/magicsock/peermap.go
+@@ -157,6 +157,7 @@
+ 	if !ok {
+ 		pi = newPeerInfo(ep)
+ 		m.byNodeKey[ep.publicKey] = pi
++		ep.noteKernelPeerSetChange()
+ 	}
+ 	m.byNodeID[ep.nodeID] = pi
+ 
+@@ -250,6 +251,9 @@
+ 		}
+ 	}
+ 
++	if _, ok := m.byNodeKey[ep.publicKey]; ok {
++		ep.noteKernelPeerSetChange()
++	}
+ 	delete(m.byNodeKey, ep.publicKey)
+ 	if was, ok := m.byNodeID[ep.nodeID]; ok && was.ep == ep {
+ 		delete(m.byNodeID, ep.nodeID)
 --- a/wgengine/magicsock/reuseport_test.go
 +++ b/wgengine/magicsock/reuseport_test.go
 @@ -11,6 +11,7 @@
@@ -1860,7 +1846,7 @@ SPDX-License-Identifier: BSD-3-Clause
  		{name: "no-reuseport", sockets: 4, noReuse: true},
  	} {
  		t.Run(tt.name, func(t *testing.T) {
-@@ -62,6 +65,9 @@
+@@ -62,11 +65,20 @@
  			}
  			c, _ := newTestConnAndRegistry(t, func(o *Options) {
  				o.UDPSockets = tt.sockets
@@ -1870,26 +1856,17 @@ SPDX-License-Identifier: BSD-3-Clause
  				o.TestOnlyPacketListener = tt.listener
  			})
  
---- a/wgengine/magicsock/peermap.go
-+++ b/wgengine/magicsock/peermap.go
-@@ -157,6 +157,7 @@
- 	if !ok {
- 		pi = newPeerInfo(ep)
- 		m.byNodeKey[ep.publicKey] = pi
-+		ep.noteKernelPeerSetChange()
- 	}
- 	m.byNodeID[ep.nodeID] = pi
- 
-@@ -250,6 +251,9 @@
- 		}
- 	}
- 
-+	if _, ok := m.byNodeKey[ep.publicKey]; ok {
-+		ep.noteKernelPeerSetChange()
-+	}
- 	delete(m.byNodeKey, ep.publicKey)
- 	if was, ok := m.byNodeID[ep.nodeID]; ok && was.ep == ep {
- 		delete(m.byNodeID, ep.nodeID)
+ 			if got := c.pconn4.group.bound; got != 1 {
+ 				t.Errorf("bound %d sockets, want 1", got)
++			}
++			if tt.kernel {
++				c.Rebind()
++				if got := c.pconn4.group.bound; got != 1 {
++					t.Errorf("after rebind bound %d sockets, want 1", got)
++				}
+ 			}
+ 			if _, _, err := c.bind.Open(0); err != nil {
+ 				t.Fatal(err)
 --- a/wgengine/router/osrouter/router_linux.go
 +++ b/wgengine/router/osrouter/router_linux.go
 @@ -65,6 +65,7 @@
@@ -3328,6 +3305,176 @@ SPDX-License-Identifier: BSD-3-Clause
 +// ServiceTUNName returns the name of the real TUN device, for the router;
 +// see NewTailscaleDevice.
 +func (t *serviceTUN) ServiceTUNName() string { return t.svcName }
+--- /dev/null
++++ b/wgengine/tswg_openwrt_linux_test.go
+@@ -0,0 +1,167 @@
++// SPDX-FileCopyrightText: 2026 Marco Costa
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_tswg
++
++package wgengine
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"tailscale.com/health"
++	"tailscale.com/ipn/ipnstate"
++	"tailscale.com/tailcfg"
++	"tailscale.com/types/key"
++	"tailscale.com/util/eventbus/eventbustest"
++	"tailscale.com/util/set"
++	"tailscale.com/util/usermetric"
++	"tailscale.com/wgengine/tswg"
++	"tailscale.com/wgengine/wgcfg"
++)
++
++type testKernel struct {
++	tswg.Client
++	peers   []tswg.Peer
++	writes  []tswg.Config
++	reads   int
++	fail    int
++	cleared chan struct{}
++}
++
++func (f *testKernel) Device(string) (*tswg.Device, error) {
++	f.reads++
++	return &tswg.Device{Peers: f.peers}, nil
++}
++func (f *testKernel) ConfigureDevice(_ string, c tswg.Config) error {
++	f.writes = append(f.writes, c)
++	if len(f.writes) == f.fail {
++		return errors.New("test netlink error")
++	}
++	for _, p := range c.Peers {
++		if p.ClearSession && f.cleared != nil {
++			close(f.cleared)
++			f.cleared = nil
++		}
++	}
++	return nil
++}
++
++func testDataplane(t *testing.T) (*kernelDataplane, *testKernel, key.NodePublic) {
++	t.Helper()
++	bus := eventbustest.NewBus(t)
++	e, err := NewFakeUserspaceEngine(t.Logf, 0, health.NewTracker(bus), new(usermetric.Registry), bus)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(e.Close)
++	peer := key.NewNode().Public()
++	ips := []netip.Prefix{netip.MustParsePrefix("100.64.0.7/32")}
++	var fn atomic.Pointer[func(key.NodePublic) (wgcfg.PeerConfig, bool)]
++	cfg := func(pk key.NodePublic) (wgcfg.PeerConfig, bool) {
++		return wgcfg.PeerConfig{AllowedIPs: ips, Hybrid: true}, pk == peer
++	}
++	fn.Store(&cfg)
++	k := newKernelDataplane(t.Logf, "test0", &fn)
++	f := new(testKernel)
++	k.nl = f
++	k.ms = e.(*userspaceEngine).magicConn
++	k.ms.UpsertPeer((&tailcfg.Node{ID: 7, Key: peer, DiscoKey: key.NewDisco().Public(), Addresses: ips}).View())
++	k.bridge, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { k.bridge.Close() })
++	return k, f, peer
++}
++
++func TestTSWGRotation(t *testing.T) {
++	for _, first := range []string{"old", "new", "full"} {
++		t.Run(first, func(t *testing.T) {
++			k, f, peer := testDataplane(t)
++			old := key.NewNode().Public()
++			st := kernelPeerState{allowedIPs: []netip.Prefix{netip.MustParsePrefix("100.64.0.7/32")}}
++			k.setPushedLocked(old, st, true)
++			k.setPeerByIPFunc(func(netip.Addr) (key.NodePublic, bool) { return peer, true })
++			var err error
++			switch first {
++			case "old":
++				err = k.syncPeerSet(set.Of(old))
++			case "new":
++				err = k.syncPeerSet(set.Of(peer))
++			default:
++				err = k.fullSync(false)
++			}
++			if err != nil || len(f.writes) != 1 || len(f.writes[0].Peers) != 2 {
++				t.Fatalf("rotation writes=%d err=%v", len(f.writes), err)
++			}
++			a, b := f.writes[0].Peers[0], f.writes[0].Peers[1]
++			if !a.Remove || a.PublicKey != old || b.PublicKey != peer || b.Remove || b.UpdateOnly || a.NewPublicKey != nil || b.NewPublicKey != nil || !b.ReplaceAllowedIPs || !(*b.Hybrid) || k.ipOwner[st.allowedIPs[0].Addr()] != peer {
++				t.Fatal("expected remove followed by complete replacement")
++			}
++		})
++	}
++}
++
++func TestTSWGRetry(t *testing.T) {
++	k, f, peer := testDataplane(t)
++	ep := netip.MustParseAddrPort("192.0.2.10:41641")
++	k.pushed[peer] = kernelPeerState{endpoint: ep}
++	f.fail = 1
++	if k.updatePeers(set.Of(peer), nil) == nil || k.pushed[peer].endpoint != ep {
++		t.Fatal("failed endpoint was cached")
++	}
++	f.fail = 2
++	k.wantFullSync = false
++	k.ctx, k.cancel = context.WithCancel(t.Context())
++	done := make(chan struct{})
++	f.cleared = done
++	k.clearSession(peer)
++	go k.reconcileLoop()
++	defer func() { k.cancel(); <-k.done }()
++	select {
++	case <-done:
++		if f.reads < 1 || len(f.writes) < 4 {
++			t.Fatal("retry did not rebuild peer before clearing session")
++		}
++	case <-time.After(4 * time.Second):
++		t.Fatal("no retry without an external event")
++	}
++}
++
++func TestTSWGPartialBatch(t *testing.T) {
++	k, f, peer := testDataplane(t)
++	keys := set.Set[key.NodePublic]{}
++	for range kernelMaxPeersPerMessage + 1 {
++		pk := key.NewNode().Public()
++		k.pushed[pk] = kernelPeerState{}
++		keys.Add(pk)
++	}
++	f.fail = 2
++	if k.syncPeerSet(keys) == nil || len(k.pushed) != len(keys) {
++		t.Fatal("partial batch committed")
++	}
++	stale := f.writes[1].Peers[0].PublicKey
++	f.peers = []tswg.Peer{{PublicKey: stale}}
++	if err := k.fullSync(true); err != nil {
++		t.Fatal(err)
++	}
++	ps := f.writes[2].Peers
++	if len(ps) != 2 || !ps[0].Remove || ps[0].PublicKey != stale || ps[1].PublicKey != peer || len(k.pushed) != 1 {
++		t.Fatal("did not reconcile actual membership")
++	}
++}
++
++func TestTSWGStatusWithoutPeers(t *testing.T) {
++	k, f, _ := testDataplane(t)
++	e := &userspaceEngine{kdp: k, magicConn: k.ms}
++	e.UpdateStatus(&ipnstate.StatusBuilder{WantPeers: false})
++	if f.reads != 0 {
++		t.Fatal("unexpected kernel dump")
++	}
++}
 --- a/wgengine/userspace.go
 +++ b/wgengine/userspace.go
 @@ -85,6 +85,7 @@
@@ -3476,3 +3623,21 @@ SPDX-License-Identifier: BSD-3-Clause
  	e.magicConn.Close()
  	if e.netMonOwned {
  		e.netMon.Close()
+@@ -1245,12 +1308,12 @@
+ }
+ 
+ func (e *userspaceEngine) UpdateStatus(sb *ipnstate.StatusBuilder) {
+-	st, err := e.getStatus()
+-	if err != nil {
+-		e.logf("wgengine: getStatus: %v", err)
+-		return
+-	}
+ 	if sb.WantPeers {
++		st, err := e.getStatus()
++		if err != nil {
++			e.logf("wgengine: getStatus: %v", err)
++			return
++		}
+ 		for _, ps := range st.Peers {
+ 			sb.AddPeer(ps.NodeKey, &ipnstate.PeerStatus{
+ 				RxBytes:       int64(ps.RxBytes),
