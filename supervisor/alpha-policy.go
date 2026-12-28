@@ -34,8 +34,8 @@ func expired(n *tailcfg.Node, now time.Time) bool {
 func hostPair(n *tailcfg.Node, remote bool, now time.Time) bool {
 	// MachineAuthorized is the local machine status. The control server
 	// omits it on remote peers. current verifies their host routes by key.
-	if (!remote && !n.MachineAuthorized) || n.Key.IsZero() || expired(n, now) || n.IsJailed || n.IsWireGuardOnly ||
-		n.UnsignedPeerAPIOnly || n.SelfNodeV4MasqAddrForThisPeer != nil || n.SelfNodeV6MasqAddrForThisPeer != nil ||
+	if (!remote && !n.MachineAuthorized) || n.Key.IsZero() || expired(n, now) ||
+		!remote && restricted(n) || n.SelfNodeV4MasqAddrForThisPeer != nil || n.SelfNodeV6MasqAddrForThisPeer != nil ||
 		len(n.Addresses) != 2 || !n.Addresses[0].Addr().Is4() || !n.Addresses[1].Addr().Is6() {
 		return false
 	}
@@ -54,6 +54,12 @@ func hostPair(n *tailcfg.Node, remote bool, now time.Time) bool {
 	return true
 }
 
+// Never grant application or control traffic to restricted peers. Still
+// validate their keys, addresses and route ownership before excluding them.
+func restricted(n *tailcfg.Node) bool {
+	return n.IsJailed || n.IsWireGuardOnly || n.UnsignedPeerAPIOnly
+}
+
 func grants(snapshot *alphaMap, peerKey string, shields bool, now time.Time) (string, error) {
 	self := &snapshot.SelfNode
 	if snapshot.Cached || !hostPair(self, false, now) {
@@ -65,7 +71,7 @@ func grants(snapshot *alphaMap, peerKey string, shields bool, now time.Time) (st
 	for i := range snapshot.Peers {
 		peer := &snapshot.Peers[i]
 		exit := peer.Key.String() == peerKey
-		if keys[peer.Key] || !hostPair(peer, true, now) {
+		if keys[peer.Key] || !hostPair(peer, true, now) || exit && restricted(peer) {
 			return "", errors.New("unverified peer")
 		}
 		keys[peer.Key] = true
@@ -97,6 +103,14 @@ func grants(snapshot *alphaMap, peerKey string, shields bool, now time.Time) (st
 	if err != nil {
 		return "", errors.New("invalid filter")
 	}
+	// Overlapping CIDRs or duplicate ACL entries can describe the same
+	// host/port grant. Charge each distinct rule against the size limit once.
+	type grant struct {
+		addr        netip.Addr
+		first, last uint16
+		tcp         bool
+	}
+	seen := make(map[grant]bool)
 	var rules strings.Builder
 	for _, m := range matches {
 		// Application grants have no network destinations.
@@ -108,6 +122,9 @@ func grants(snapshot *alphaMap, peerKey string, shields bool, now time.Time) (st
 		}
 		for j := range snapshot.Peers {
 			peer := &snapshot.Peers[j]
+			if restricted(peer) {
+				continue
+			}
 			for i, family := range []string{"ip", "ip6"} {
 				src, dst := peer.Addresses[i].Addr(), self.Addresses[i].Addr()
 				if !m.SrcsContains(src) {
@@ -135,6 +152,11 @@ func grants(snapshot *alphaMap, peerKey string, shields bool, now time.Time) (st
 						default:
 							continue // No inbound ICMP requests in the client profile.
 						}
+						g := grant{src, first, last, proto == 6}
+						if seen[g] {
+							continue
+						}
+						seen[g] = true
 						fmt.Fprintf(&rules, "add rule inet tswg_alpha grants %s saddr %s %s daddr %s %s dport %s ct direction original accept\n", family, src, family, dst, transport, ports)
 						if rules.Len() > 32768 {
 							return "", errors.New("filter too large")
@@ -147,10 +169,40 @@ func grants(snapshot *alphaMap, peerKey string, shields bool, now time.Time) (st
 	return rules.String(), nil
 }
 
+// Details are collected only for an explicit status request. Do not
+// expose addresses, IDs or keys from the local API.
+type policyReport struct {
+	exit, path, version string
+	handshake           time.Time
+	shields             bool
+	skipped             int
+}
+
 func current(ctx context.Context, client *local.Client, peerKey string, dev *tswg.Device) (string, error) {
+	return evaluate(ctx, client, peerKey, dev, nil)
+}
+
+func evaluate(ctx context.Context, client *local.Client, peerKey string, dev *tswg.Device, report *policyReport) (string, error) {
 	status, err := client.StatusWithoutPeers(ctx)
-	if err != nil || status.BackendState != "Running" || status.Self == nil || status.ExitNodeStatus == nil {
-		return "", errors.New("waiting for exit")
+	if err != nil || status.BackendState != "Running" || status.Self == nil {
+		return "", errors.New("client not running")
+	}
+	if report != nil {
+		if v, _, _ := strings.Cut(status.Version, "-"); v != "" && len(v) <= 32 && strings.Trim(v, "0123456789.") == "" {
+			report.version = v
+		}
+	}
+	if status.ExitNodeStatus == nil {
+		if report != nil {
+			report.exit = "none"
+		}
+		return "", errors.New("no exit selected")
+	}
+	if report != nil {
+		report.exit = "offline"
+		if status.ExitNodeStatus.Online {
+			report.exit = "online"
+		}
 	}
 	snapshot, err := local.GetDebugResultJSON[alphaMap](ctx, client, "current-netmap")
 	if err != nil || dev == nil || snapshot.SelfNode.Key != status.Self.PublicKey || dev.PublicKey != status.Self.PublicKey {
@@ -175,6 +227,15 @@ func current(ctx context.Context, client *local.Client, peerKey string, dev *tsw
 		for _, p := range dev.Peers {
 			if p.PublicKey.String() != peerKey {
 				continue
+			}
+			if report != nil {
+				report.handshake = p.LastHandshake
+				if p.Endpoint.IsValid() {
+					report.path = "direct"
+					if p.Endpoint.Addr().IsLoopback() {
+						report.path = "bridge"
+					}
+				}
 			}
 			for _, ip := range p.AllowedIPs {
 				if ip.Bits() == 0 {
@@ -233,12 +294,18 @@ func current(ctx context.Context, client *local.Client, peerKey string, dev *tsw
 				return "", errors.New("kernel peer mismatch")
 			}
 		}
+		if report != nil && restricted(p) {
+			report.skipped++
+		}
 		active = append(active, *p)
 	}
 	snapshot.Peers = active
 	prefs, err := client.GetPrefs(ctx)
 	if err != nil || !prefs.WantRunning || len(prefs.AdvertiseRoutes) != 0 {
 		return "", errors.New("unsupported client preferences")
+	}
+	if report != nil {
+		report.shields = prefs.ShieldsUp
 	}
 	ports, err := grants(&snapshot, peerKey, prefs.ShieldsUp, now)
 	if err != nil || prefs.ShieldsUp {
@@ -248,6 +315,9 @@ func current(ctx context.Context, client *local.Client, peerKey string, dev *tsw
 	var rules strings.Builder
 	rules.WriteString(ports)
 	for i := range snapshot.Peers {
+		if restricted(&snapshot.Peers[i]) {
+			continue
+		}
 		src, dst := snapshot.Peers[i].Addresses, snapshot.SelfNode.Addresses
 		fmt.Fprintf(&rules, "add rule inet tswg_alpha grants ip saddr %s ip daddr %s ip protocol 99 counter accept\n", src[0].Addr(), dst[0].Addr())
 		fmt.Fprintf(&rules, "add rule inet tswg_alpha grants ip6 saddr %s ip6 daddr %s ip6 nexthdr 99 counter accept\n", src[1].Addr(), dst[1].Addr())

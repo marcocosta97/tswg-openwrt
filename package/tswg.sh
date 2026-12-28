@@ -161,12 +161,18 @@ case "$1" in
         echo package=@TAG@
         echo profile=@NAME@
         if ours; then echo 'provider=alpha'; elif mounted; then echo 'provider=unknown'; else echo 'provider=original'; fi
-        if test -L "$boot"; then echo boot=on; else echo boot=off; fi
+        if test -L "$boot"; then
+            echo boot=on
+            if ! ours; then echo warning=boot_provider_mismatch; fi
+        else echo boot=off; fi
         if test -f "$lan_file"; then
             if ip -4 rule show pref 5100 | grep -q 'iif lo'; then echo lan=protected; else echo lan=missing; fi
         fi
         if ip -d link show tailscale0 2>/dev/null | grep -qw tswg; then
             echo path=kernel
+            if ours; then
+                timeout 4 "$base/agent" --tswg-status || echo policy=unknown
+            fi
         elif test -e /sys/class/net/tailscale0; then echo path=other; else echo path=stopped; fi
         if test -e /sys/class/net/tailscale0 || test -f "$fw_state" || table_present; then
             firewall_status

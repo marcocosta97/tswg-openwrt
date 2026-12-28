@@ -3,6 +3,8 @@ Enable: turn Tailscale off in GL.iNet, run tswg enable and tswg status.
 Turn it back on in GL.iNet and sign in if asked. Check tswg status for path=kernel.
 In tswg status, grants=live means TCP or UDP rules are active. grants=control
 allows only control probes. Check connectivity separately from a LAN device.
+Status reports the selected exit and its last handshake on demand. 'bridge'
+can indicate relay traffic or a path still being established.
 Pause: turn Tailscale off in GL.iNet. Turn it back on to resume the same provider.
 Restore: with Tailscale off, run tswg disable and tswg status. Check
 provider=original and boot=off, then turn Tailscale on in GL.iNet.

@@ -66,6 +66,12 @@ if test -e "$R/interrupt"; then echo invalid >> "$2/usr/libexec/tswg/NOTICE"; fi
 }
 
 
+AGENT = b"""#!/bin/sh
+set -eu
+if test "$1" = --tswg-status; then echo exit_node=online; exit 0; fi
+"""
+
+
 class RouterTest(unittest.TestCase):
     def put(self, name, contents='', mode=0o644):
         f = self.root / name
@@ -111,7 +117,7 @@ class RouterTest(unittest.TestCase):
         self.base = self.root / 'usr/libexec/tswg'
         self.cli = self.root / 'usr/sbin/tswg'
         for key in ('module', 'daemon', 'agent'):
-            t[key + '_sha256'] = sha256(key.encode()).hexdigest()
+            t[key + '_sha256'] = sha256(AGENT if key == "agent" else key.encode()).hexdigest()
         render = build.render
 
         def isolated(*args, **kwargs):
@@ -120,7 +126,7 @@ class RouterTest(unittest.TestCase):
                           lambda m: str(self.root) + m[0], script)
 
         with patch.object(build, 'render', isolated), redirect_stdout(StringIO()):
-            self.pkg = build.build(t, b'module', b'daemon', b'agent', self.root / t['asset'])
+            self.pkg = build.build(t, b'module', b'daemon', AGENT, self.root / t['asset'])
             self.script = self.put('install.sh', build.bootstrap([(t, self.pkg)]))
 
     def call(self, *args, data=None, ok=True):
@@ -130,6 +136,12 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(proc.returncode == 0, ok, output)
         self.assertNotIn('private-', output)
         return output
+
+    def test_boot_fallback_warning(self):
+        self.call(self.script, 'install', '--yes')
+        self.call(self.cli, 'enable')
+        self.call(self.cli, 'detach')
+        self.assertIn('warning=boot_provider_mismatch', self.call(self.cli, 'status'))
 
     def test_stock(self):
         link = self.root / 'usr/sbin/tailscale'
@@ -280,6 +292,7 @@ exec /usr/bin/awk "$@"
         self.assertIn('firewall=inactive', stopped)
         link = self.put('sys/class/net/tailscale0')
         self.assertIn('grants=unknown', self.call(self.cli, 'status'))
+        self.assertIn('exit_node=online', self.call(self.cli, 'status'))
         rules = 'table inet tswg_alpha {\n chain inbound { counter drop }\n}\n'
         digest = sha256(rules.encode()).hexdigest()
         state = self.put('var/run/tswg.firewall', digest + ' live\n')

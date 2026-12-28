@@ -23,6 +23,10 @@ func launch(ctx context.Context) error {
 	if len(os.Args) == 2 && (os.Args[1] == "--cleanup" || os.Args[1] == "--version" || os.Args[1] == "version") {
 		return syscall.Exec(binary, os.Args, os.Environ())
 	}
+	if len(os.Args) == 2 && os.Args[1] == "--tswg-status" {
+		diagnostics(ctx)
+		return nil
+	}
 	if !validInvocation() {
 		return errors.New("unsupported GL daemon arguments")
 	}

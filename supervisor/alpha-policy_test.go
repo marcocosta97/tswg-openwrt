@@ -307,3 +307,73 @@ func TestFirewallFingerprint(t *testing.T) {
 		t.Fatal("missing rule went undetected")
 	}
 }
+
+func TestRestrictedPeerAndDiagnostics(t *testing.T) {
+	s := alphaFixture()
+	s.Peers[0].StableID = "chosen"
+	s.PacketFilterRules = tailcfg.FilterAllowAll
+	p := s.Peers[0]
+	other := tailcfg.Node{StableID: "other", Key: key.NewNode().Public(), HomeDERP: 1, Addresses: []netip.Prefix{netip.MustParsePrefix("100.66.1.7/32"), netip.MustParsePrefix("fd7a:115c:a1e0::7/128")}}
+	s.Peers = append(s.Peers, other)
+	st := ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{PublicKey: s.SelfNode.Key}, ExitNodeStatus: &ipnstate.ExitNodeStatus{ID: p.StableID, Online: true}}
+	prefs := ipn.Prefs{WantRunning: true}
+	api := labAPI{"GET /localapi/v0/status?peers=false": &st, "GET /localapi/v0/prefs": &prefs, "POST /localapi/v0/debug?action=current-netmap": &s}
+	c := &local.Client{Transport: api, OmitAuth: true, UseSocketOnly: true}
+	now := time.Now()
+	dev := &tswg.Device{PublicKey: s.SelfNode.Key, Peers: []tswg.Peer{
+		{PublicKey: p.Key, AllowedIPs: p.AllowedIPs, Endpoint: netip.MustParseAddrPort("192.0.2.1:41641"), LastHandshake: now.Add(-24 * time.Second)},
+		{PublicKey: other.Key, AllowedIPs: other.Addresses},
+	}}
+	for _, flag := range []*bool{&s.Peers[1].IsJailed, &s.Peers[1].UnsignedPeerAPIOnly, &s.Peers[1].IsWireGuardOnly} {
+		*flag = true
+		r := policyReport{}
+		rules, err := evaluate(t.Context(), c, "", dev, &r)
+		if err != nil || strings.Count(rules, "\n") != 6 || strings.Contains(rules, "100.66.1.7") || strings.Contains(rules, ":7 ") {
+			t.Fatalf("unexpected grant %q %v", rules, err)
+		}
+		if got := r.summary(err, now); got != "exit_node=online\nconnection=direct\nlast_handshake=24s\npolicy=verified\nrestricted_peers=1" {
+			t.Fatal(got)
+		}
+		*flag = false
+	}
+	dev.Peers[0].Endpoint = netip.MustParseAddrPort("127.0.0.1:1234")
+	prefs.ShieldsUp = true
+	r := policyReport{}
+	rules, err := evaluate(t.Context(), c, "", dev, &r)
+	if err != nil || rules != "" || r.path != "bridge" || !strings.Contains(r.summary(err, now), "policy=shields_up") {
+		t.Fatal(r, rules, err)
+	}
+	prefs.ShieldsUp = false
+	s.Peers[1].IsJailed = true
+	dev.Peers[1].PublicKey = key.NewNode().Public()
+	if rules, err := current(t.Context(), c, "", dev); err == nil || rules != "" {
+		t.Fatal("route mismatch accepted")
+	}
+	st.ExitNodeStatus = nil
+	r = policyReport{}
+	if rules, err := evaluate(t.Context(), c, "", dev, &r); err == nil || rules != "" || r.exit != "none" {
+		t.Fatal("missing exit accepted")
+	}
+}
+
+func TestDuplicateGrants(t *testing.T) {
+	s := alphaFixture()
+	now := time.Now()
+	k := s.Peers[0].Key.String()
+	expected, err := grants(&s, k, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 400; i++ {
+		s.PacketFilterRules = append(s.PacketFilterRules, s.PacketFilterRules[0])
+	}
+	if rules, err := grants(&s, k, false, now); err != nil || rules != expected {
+		t.Fatalf("duplicate grants: %v (%d bytes)", err, len(rules))
+	}
+	for i := 2; i < len(s.PacketFilterRules); i++ {
+		s.PacketFilterRules[i].DstPorts = []tailcfg.NetPortRange{{IP: "*", Ports: tailcfg.PortRange{First: uint16(i), Last: uint16(i)}}}
+	}
+	if rules, err := grants(&s, k, false, now); err == nil || rules != "" {
+		t.Fatal("oversize filter accepted")
+	}
+}

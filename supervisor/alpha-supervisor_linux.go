@@ -122,6 +122,32 @@ func recordPolicy(rules string) (string, error) {
 	return digest, os.Rename(firewallState+".new", firewallState)
 }
 
+func (r policyReport) summary(err error, now time.Time) string {
+	reason := "verified"
+	if err != nil {
+		reason = strings.ReplaceAll(err.Error(), " ", "_")
+	} else if r.shields {
+		reason = "shields_up"
+	}
+	age := "unknown"
+	if !r.handshake.IsZero() && !r.handshake.After(now) {
+		age = fmt.Sprintf("%ds", int64(now.Sub(r.handshake)/time.Second))
+	}
+	return fmt.Sprintf("exit_node=%s\nconnection=%s\nlast_handshake=%s\npolicy=%s\nrestricted_peers=%d", r.exit, r.path, age, reason, r.skipped)
+}
+
+func diagnostics(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	report := policyReport{exit: "unknown", path: "unknown", version: "unknown"}
+	_, err := evaluate(ctx, localClient(), "", kernelDevice(), &report)
+	fmt.Printf("tailscale=%s\n%s\n", report.version, report.summary(err, time.Now()))
+}
+
+func localClient() *local.Client {
+	return &local.Client{Socket: "/var/run/tailscale/tailscaled.sock", UseSocketOnly: true, OmitAuth: true}
+}
+
 func kernelDevice() *tswg.Device {
 	c, err := tswg.Open()
 	if err != nil {
@@ -179,7 +205,7 @@ func runDaemon(ctx context.Context, peer, daemon string, args []string) error {
 			}
 		}
 	}()
-	client := &local.Client{Socket: "/var/run/tailscale/tailscaled.sock", UseSocketOnly: true, OmitAuth: true}
+	client := localClient()
 	lastAudit := time.Now()
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
