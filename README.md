@@ -87,6 +87,10 @@ script=$(cat install.sh) &&
 
 </details>
 
+## Updating
+
+Run `tswg update` from a local SSH session. An active tunnel will briefly stop. Check connectivity from a LAN device before running `tswg confirm` to remove the previous version. For an older installation, run the installer above again.
+
 ## Manual build
 
 From a clean checkout on x86-64 Linux, run
