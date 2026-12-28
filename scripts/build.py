@@ -13,7 +13,7 @@ import tarfile
 from profiles import KEYS, ROOT, load_target, validate
 
 HERE = ROOT / 'package'
-TAG = 'v0.1.0-alpha.5'
+TAG = 'v0.1.0-alpha.6'
 
 
 def kernel_deps(t):
@@ -88,7 +88,8 @@ def notices(target):
 def render(target, name, **fields):
     text = (HERE / name).read_text()
     for key, part in [('CHECK', 'check.sh'), ('DETECT', 'detect.sh'),
-                      ('SUMMARY', 'summary.sh'), ('USAGE', 'usage.txt')]:
+                      ('VERSIONS', 'version.sh'), ('SUMMARY', 'summary.sh'),
+                      ('PROVIDER', 'provider.sh'), ('ACTIVE', 'active.sh'), ('USAGE', 'usage.txt')]:
         if '@' + key + '@' in text:
             text = text.replace('@' + key + '@', (HERE / part).read_text().rstrip())
     if target:
@@ -96,12 +97,12 @@ def render(target, name, **fields):
         fields['gl_hashes'] = '|'.join(pins.pop('/usr/bin/gl_tailscale'))
         for mod in target['crypto']:
             pins[f"/lib/modules/{target['kernel']}/{mod['module']}.ko"] = mod['sha256']
-        fields.update(tag=TAG, key=detection(target), pins='\n'.join(f'{v}  {k}' for k, v in pins.items()),
+        fields.update(key=detection(target), pins='\n'.join(f'{v}  {k}' for k, v in pins.items()),
                       crypto_modules=' '.join(m['module'] + ':' + m['module'].replace('-', '_')
                                               for m in target['crypto']),
                       release_modules=' '.join(m['module'].replace('-', '_') for m in
                                                reversed(target['crypto']) if m['unload']))
-    params = target | fields | {'offset': '@OFFSET@'}
+    params = {'tag': TAG} | target | fields | {'offset': '@OFFSET@'}
     return re.sub(r'@([A-Z_]+)@', lambda m: str(params[m[1].lower()]), text)
 
 

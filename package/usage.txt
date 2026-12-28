@@ -5,8 +5,9 @@ In tswg status, grants=live means TCP or UDP rules are active. grants=control
 allows only control probes. Check connectivity separately from a LAN device.
 Status reports the selected exit and its last handshake on demand. 'bridge'
 can indicate relay traffic or a path still being established.
-Update: turn Tailscale off in GL.iNet and run tswg disable, then tswg update.
-Run tswg enable, turn Tailscale on and verify connectivity. Run tswg confirm
+Update: run tswg update over the LAN. A running tunnel stops briefly and
+restarts automatically. A disabled installation stays disabled.
+Check connectivity from a LAN device before running tswg confirm
 to remove the rollback copy. To revert instead, turn Tailscale off and run
 tswg disable, tswg rollback and tswg enable before turning it back on.
 Pause: turn Tailscale off in GL.iNet. Turn it back on to resume the same provider.

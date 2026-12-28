@@ -27,12 +27,38 @@ detect() {
         fail "Missing or ambiguous firmware/kernel metadata. Detected $detected"
     fi
 }
+# SPDX-FileCopyrightText: 2026 Marco Costa
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Compare only release tags that the installer supports. Prefix the sortable
+# keys so awk cannot round long digit strings to floating point numbers.
+upgrade_version() {
+    installed=$(sed -n 's/^[[:space:]]*echo package=//p' "$base/tswg")
+    new=v0.1.0-alpha.6
+    order=$(printf '%s\n%s\n' "$installed" "$new" | LC_ALL=C awk -F '[.-]' '
+        function number(n) { return n ~ /^(0|[1-9][0-9]*)$/ && length(n) <= 9 }
+        {
+            if ($0 !~ /^v[0-9]+[.][0-9]+[.][0-9]+(-(alpha|beta|rc)[.][0-9]+)?$/) exit 1
+            sub(/^v/, "", $1)
+            if (!number($1) || !number($2) || !number($3) || (NF == 5 && !number($5))) exit 1
+            rank = ($4 == "alpha" ? 0 : $4 == "beta" ? 1 : $4 == "rc" ? 2 : 3)
+            key[NR] = sprintf("v%09d%09d%09d%d%09d", $1, $2, $3, rank, $5)
+        }
+        END {
+            if (NR != 2 || !key[1] || !key[2]) exit 1
+            if (key[1] < sprintf("v%09d%09d%09d%d%09d", 0, 1, 0, 0, 4)) { print "old"; exit }
+            print (key[1] == key[2] ? "same" : key[1] < key[2] ? "upgrade" : "downgrade")
+        }') || fail 'Unrecognized tswg version. Inspect the installation before updating.'
+    test "$order" != old || fail 'In-place updates require alpha 4 or later'
+    test "$order" != downgrade || fail "Refusing downgrade from $installed to $new"
+}
 usage() {
     cat <<'HELP'
 Usage: sh install.sh [install|update|check|verify] [--yes] [FILE|-]
        sh install.sh verify --target MODEL/BUILD [FILE|-]
-Install (default) asks on /dev/tty. --yes skips only that question.
-Update replaces a disabled installation and keeps one local rollback copy.
+With no command, install or upgrade as needed. Use install for a new installation only.
+Update keeps one local rollback copy. An active tunnel will briefly stop.
+Confirm on /dev/tty or explicitly pass --yes.
 Check verifies the package and runs router preflight without installation.
 Verify checks the release SHA-256 only, even off-router. It never executes the file.
 Examples:
@@ -54,10 +80,11 @@ select_package() {
             test "$actual" = "$sum" || continue
         fi
         count=$((count + 1))
+        profile=$id
         asset=$file
         digest=$sum
     done <<'TARGETS'
-gl-mg1300/1087 mango-1087-alpha5.run d62b5144696b3bb655510c78b09eff54915372d8f7225374261f3307e634bdd5 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
+gl-mg1300/1087 mango-1087-alpha6.run 51ced69e55625f2a53939d83e3ad924edccfe4786e271beaa5e7c3dbaf9ed22d glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
 TARGETS
     case "$count" in
         1) ;;
@@ -67,14 +94,14 @@ TARGETS
 }
 
 main() {
-    action=install input='' target='' yes=''
+    action=auto input='' target='' yes=''
     case "${1:-}" in
         -h|--help|help) usage; exit 0 ;;
         check|install|update|verify) action=$1; shift ;;
     esac
     while test "$#" -gt 0; do
         case "$1" in
-            --yes) case "$action" in install|update) ;; *) fail 'Use --yes with install or update' ;; esac; yes=--yes ;;
+            --yes) case "$action" in auto|install|update) ;; *) fail 'Use --yes with install or update' ;; esac; yes=--yes ;;
             --target) test "$action" = verify && test -z "$target" && test -n "${2:-}" ||
                           fail 'Use verify --target MODEL/BUILD'; target=$2; shift ;;
             -|[!-]*) test -z "$input" || fail 'Expected a single package'; input=$1 ;;
@@ -83,6 +110,35 @@ main() {
         shift
     done
     if test "$action" != verify; then detect; select_package; fi
+    case "$action" in
+        auto|update)
+            base=/usr/libexec/tswg
+            for item in "$base.previous" "$base/.rollback"; do
+                if test -e "$item" || test -L "$item"; then
+                    fail 'Inspect tswg status. Resolve the pending update with tswg confirm or tswg rollback.'
+                fi
+            done
+            if test -d "$base" && test ! -L "$base"; then
+                for item in .installed tswg; do
+                    test -f "$base/$item" && test ! -L "$base/$item" || fail 'Incomplete tswg installation'
+                done
+                test "$(sed -n 's/^[[:space:]]*echo profile=//p' "$base/tswg")" = "$profile" ||
+                    fail 'Incompatible package profile'
+                upgrade_version
+                if test "$order" = same; then
+                    echo "Already up to date ($installed)."
+                    exit 0
+                fi
+                if test "$action" = auto && test -n "$yes"; then
+                    fail 'Use update --yes explicitly to replace an installed version'
+                fi
+                action=update
+            else
+                test ! -e "$base" && test ! -L "$base" || fail 'Unexpected installation path'
+                test "$action" = auto || fail 'No tswg installation to update'
+                action=install
+            fi ;;
+    esac
     command -v sha256sum >/dev/null || fail 'Missing sha256sum'
     if test -z "$input"; then command -v curl >/dev/null || fail 'Install curl or supply a local file'; fi
     tmp=$(mktemp -d /tmp/tswg-download.XXXXXX)
@@ -96,7 +152,7 @@ main() {
     fi
     if test "$action" = verify; then select_package; fi
     if test -z "$input"; then
-        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.5/$asset
+        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.6/$asset
         printf '\nDownloading %s\n' "$asset"
         meter=-s
         if test -t 2; then meter=--progress-bar; fi
@@ -106,10 +162,9 @@ main() {
     printf '%s  %s\n' "$digest" "$pkg" | sha256sum -c - >/dev/null || fail 'Package SHA-256 mismatch'
     echo 'Package SHA-256 verified.'
     if test "$action" != verify; then
-        # Run just the verified header so the shell never holds the tmpfs bundle open.
-        header=$(LC_ALL=C sed '/^exit 0$/q' "$pkg")
-        sh -c "temporary_bundle=1
-$header" "$pkg" "$action" ${yes:+"$yes"}
+        # GL identifies its daemon by command line. Keep the header out of argv.
+        LC_ALL=C sed '/^exit 0$/q' "$pkg" >"$tmp/installer"
+        sh "$tmp/installer" "$action" ${yes:+"$yes"}
     fi
 }
 

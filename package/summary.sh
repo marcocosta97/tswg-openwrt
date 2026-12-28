@@ -8,6 +8,8 @@ setting() {
 summary() {
     origin=Unknown admon=Unknown fix=Unknown updater=Unknown
     current=$(version)
+    instruction='Keep Tailscale off in GL.iNet.'
+    if test -n "$active"; then instruction='Leave the GL.iNet panel unchanged.'; fi
     case "$(uci -q get tailscale.settings.killswitch || :)" in
         0) native=Off ;;
         1) native='Enabled with an exit node' ;;
@@ -20,8 +22,8 @@ summary() {
     case "$current" in *.by.admon.*) admon='Branded build' ;; esac
     if test -f /rom/usr/sbin/tailscaled && test ! -L /rom/usr/sbin/tailscaled; then
         rom=$(sha256sum /rom/usr/sbin/tailscaled)
-        active=$(sha256sum "$daemon")
-        if test "${rom%% *}" = "${active%% *}"; then origin='Stock (matches ROM)'; fi
+        current_hash=$(sha256sum "$daemon")
+        if test "${rom%% *}" = "${current_hash%% *}"; then origin='Stock (matches ROM)'; fi
     fi
     if test -x /etc/init.d/ts-fix && test -f /etc/config/ts-fix; then fix=Present; fi
     if sed 's/#.*//' /etc/crontabs/root 2>/dev/null |
@@ -46,7 +48,7 @@ Current installation
   gl-tailscale-fix / Follow exit node: $(setting ks_follow_exit_node)
 
 Before you continue
-  - Use the LAN and keep physical access. Keep Tailscale off in GL.iNet.
+  - Use the LAN and keep physical access. $instruction
   - GL.iNet manages one service. Enabling tswg mounts it over the original
     binary. The original stays on flash. Back it up separately.
   - The login in /etc/tailscale/ is preserved. A new login in /etc/tswg/

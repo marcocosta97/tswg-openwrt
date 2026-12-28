@@ -12,6 +12,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -21,7 +22,12 @@ import build
 TOOLS = {
     'uname': 'echo 5.10.176',
     'df': 'echo "disk 100000 0 99999"',
-    'uci': '''case "$3" in
+    'uci': '''case "$1" in
+    changes) test ! -f "$R/pending" || echo pending; exit 0 ;;
+    set) test "$2" = tailscale.settings.enabled=0; echo 0 > "$R/enabled"; exit 0 ;;
+    revert) test "$2" = tailscale.settings.enabled; echo 1 > "$R/enabled"; exit 0 ;;
+esac
+case "$3" in
     network.lan.ipaddr) echo 192.168.9.1 ;;
     network.lan.netmask) echo 255.255.255.0 ;;
     tailscale.settings) echo settings ;;
@@ -35,12 +41,14 @@ TOOLS = {
 esac''',
     'ipcalc.sh': 'echo NETWORK=192.168.9.0; echo PREFIX=24',
     'ip': '''case "$*" in
+    "-4 route show table 52") echo "default dev tailscale0" ;;
     "-4 rule show pref 5280") test ! -f "$R/block" || echo '5280: from all iif br-lan blackhole' ;;
     "-4 rule show pref 5100") test ! -f "$R/rule" || cat "$R/rule" ;;
     "-4 rule add "*) test ! -f "$R/rule"; shift 3; echo "$*" > "$R/rule" ;;
     "-4 rule del "*) shift 3; test "$(cat "$R/rule")" = "$*"; rm "$R/rule" ;;
     *) test -e "$R/sys/class/net/tailscale0" && echo tswg ;;
 esac''',
+    'sleep': ':', 'jsonfilter': 'cat; test ! -f "$R/no-exit"',
     'flock': ':', 'nft': '''case "$*" in
     "list tables") if test -f "$R/table"; then echo 'table inet tswg_alpha'; fi ;;
     "-s -n list table inet tswg_alpha") cat "$R/table" ;;
@@ -56,7 +64,8 @@ echo "1 2 3 4 $4" >"$R/proc/self/mountinfo"''',
     'insmod': '''name=$(basename "$1" .ko | tr - _)
 mkdir "$R/sys/module/$name"
 echo live > "$R/sys/module/$name/initstate"''',
-    'rmmod': 'rm "$R/sys/module/$1/initstate"; rmdir "$R/sys/module/$1"',
+    'rmmod': '''if test -f "$R/busy"; then rm "$R/busy"; exit 1; fi
+rm "$R/sys/module/$1/initstate"; rmdir "$R/sys/module/$1"''',
     'opkg': '''test "$1" = --offline-root
 for pkg in "$6" "$7" "$8"; do
     tar -xOf "$pkg" ./data.tar.gz | tar -xz -C "$2"
@@ -70,13 +79,42 @@ if test -e "$R/interrupt"; then echo invalid >> "$2/usr/libexec/tswg/NOTICE"; fi
 # lets the installer exercise a filesystem that rejects it.
 AGENT = b"""#!/bin/sh
 set -eu
-if test "$1" = --tswg-status; then echo exit_node=online; exit 0; fi
+case "$1" in
+    status) cat "$R/identity"; exit 0 ;;
+    --tswg-status)
+        if test -e "$R/no-exit"; then echo policy=no_exit_selected
+        else echo exit_node=online; echo last_handshake=3s; echo policy=verified; fi
+        exit 0 ;;
+esac
 test "$1" = --tswg-exchange
 test ! -e "$R/no-exchange"
 cd "$R/usr/libexec"
 mv tswg temp
 mv tswg.previous tswg
 mv temp tswg.previous
+"""
+
+
+SERVICE = """#!/bin/sh
+set -eu
+echo "$1" >> "$R/actions"
+case "$1" in
+    stop)
+        if test -e "$R/disconnect"; then touch "$R/stopping"; /bin/sleep 1; fi
+        test ! -f "$R/stuck" || exit 1
+        rm -f "$R/sys/class/net/tailscale0"
+        test ! -f "$R/stop-error" ;;
+    start)
+        if test -f "$R/fail-start"; then rm "$R/fail-start"; exit 1; fi
+        echo Running >"$R/identity"
+        echo private-node >>"$R/identity"
+        if test ! -f "$R/no-exit"; then echo private-exit >>"$R/identity"; fi
+        if test -f "$R/changed"; then rm "$R/changed"; echo wrong >"$R/identity"; fi
+        touch "$R/sys/class/net/tailscale0"
+        echo firewall >"$R/table"
+        sha256sum "$R/table" | awk '{print $1,"live"}' >"$R/var/run/tswg.firewall"
+        echo ' elements = { "tailscale0" }' >>"$R/table" ;;
+esac
 """
 
 
@@ -113,6 +151,8 @@ class RouterTest(unittest.TestCase):
         for name in t['gl_files']:
             self.put(name[1:])
             t['gl_files'][name] = sha256(b'').hexdigest()
+        self.service = self.put('etc/init.d/tailscale', SERVICE, 0o755)
+        t['gl_files']['/etc/init.d/tailscale'] = sha256(SERVICE.encode()).hexdigest()
         t['gl_files']['/usr/bin/gl_tailscale'] = [sha256(x).hexdigest() for x in (b'', b'stock')]
         for mod in t['crypto']:
             self.put('lib/modules/' + t['kernel'] + '/' + mod['module'] + '.ko')
@@ -153,6 +193,100 @@ class RouterTest(unittest.TestCase):
         self.previous = self.base.with_name('tswg.previous')
         return script.read_bytes()
 
+    def running(self):
+        old = self.previous_install()
+        self.call(self.cli, 'enable')
+        self.put('enabled', '1')
+        self.call(self.service, 'start')
+        return old
+
+    def test_active_upgrade(self):
+        self.running()
+        self.assertIn('Tunnel restored', self.call(self.script, 'update', '--yes'))
+        self.assertIn('rollback=pending', self.call(self.cli, 'status'))
+        self.assertTrue(self.original.samefile(self.base / 'agent'))
+        self.assertEqual(self.saved.read_text(), 'private-saved')
+        self.assertEqual((self.root/'enabled').read_text().strip(), '1')
+        self.call(self.cli, 'confirm')
+
+    def test_active_without_exit(self):
+        self.put('stop-error')
+        self.put('no-exit')
+        self.running()
+        self.call(self.script, 'update', '--yes')
+        self.assertIn('policy=no_exit_selected', self.call(self.cli, 'status'))
+
+    def test_restore_active(self):
+        old = self.running()
+        for failure in ('interrupt', 'busy', 'no-exchange', 'fail-start', 'changed'):
+            with self.subTest(failure=failure):
+                marker = self.put(failure)
+                log = self.call(self.script, 'update', '--yes', ok=False)
+                self.assertIn('Previous service restarted', log)
+                self.assertEqual(old, self.cli.read_bytes())
+                self.assertTrue(self.original.samefile(self.base / 'agent'))
+                self.assertEqual((self.root/'enabled').read_text().strip(), '1')
+                self.assertTrue((self.root/'sys/class/net/tailscale0').exists())
+                self.assertFalse(self.previous.exists())
+                marker.unlink(missing_ok=True)
+
+    def test_disconnect_while_stopping(self):
+        self.running()
+        self.put('disconnect')
+        self.put('fail-start')
+        pid, fd = pty.fork()
+        if not pid:
+            os.chdir(self.root)
+            os.execve('/bin/sh', ['sh', self.script, 'update', '--yes'], self.env)
+        try:
+            output = b''
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline and not (self.root/'stopping').exists():
+                if select.select([fd], [], [], .05)[0]:
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                    output += data
+            self.assertTrue((self.root/'stopping').exists(), output[-250:])
+        finally:
+            os.close(fd)
+            os.waitpid(pid, 0)
+        for _ in range(500):
+            if (self.root/'actions').read_text().count('start') == 3 and (self.root/'table').exists():
+                break
+            time.sleep(.02)
+        self.assertIn('package=v0.1.0-alpha.4', self.call(self.cli, 'status'))
+        self.assertEqual((self.root/'enabled').read_text().strip(), '1')
+        self.assertEqual((self.root/'actions').read_text().count('start'), 3)
+        self.assertTrue(self.original.samefile(self.base / 'agent'))
+
+    def test_stuck_service(self):
+        old = self.running()
+        self.put('stuck')
+        self.call(self.script, 'update', '--yes', ok=False)
+        self.assertEqual((self.root/'enabled').read_text().strip(), '1')
+        self.assertEqual(old, self.cli.read_bytes())
+        self.assertTrue(self.original.samefile(self.base / 'agent'))
+
+    def test_pending_settings(self):
+        self.running()
+        self.put('pending')
+        self.assertIn('pending GL', self.call(self.script, 'update', '--yes', ok=False))
+        self.assertEqual((self.root/'actions').read_text(), 'start\n')
+
+    def test_auto_installer(self):
+        self.put('rom/usr/sbin/tailscaled', 'stock')
+        self.previous_install()
+        self.assertIn('update --yes', self.call(self.script, '--yes', ok=False))
+        self.assertIn('No controlling terminal', self.call(self.script, ok=False))
+        self.call(self.script, 'update', '--yes')
+        self.assertIn('pending update', self.call(self.script, ok=False))
+        self.call(self.cli, 'enable')
+        self.call(self.cli, 'confirm')
+        self.pkg.unlink()
+        self.assertIn('Already up to date', self.call(self.script))
+        self.assertIn('Already up to date', self.call(self.cli, 'update'))
+
     def test_update_and_rollback(self):
         old = self.previous_install()
         self.call(self.cli, 'enable')
@@ -179,7 +313,7 @@ class RouterTest(unittest.TestCase):
         self.assertFalse(self.previous.exists())
         self.assertEqual(self.saved.read_text(), 'private-saved')
         self.call(self.cli, 'disable')
-        self.assertIn('newer compatible', self.call(self.script, 'update', '--yes', ok=False))
+        self.assertIn('Already up to date', self.call(self.script, 'update', '--yes'))
         self.call(self.cli, 'uninstall')
 
     def test_update_failures(self):
@@ -307,27 +441,39 @@ exec /usr/bin/awk "$@"
         self.assertIn('No controlling terminal', self.call(self.script, 'install', '-',
                       data=self.pkg.read_bytes(), ok=False))
         for reply in [b'\n', b'n\n', b'y\n']:
-            pid, fd = pty.fork()
-            if not pid:
-                os.chdir(self.root)
-                os.execve('/bin/sh', ['sh', '-c', 'cat install.sh | sh'], self.env)
-            os.write(fd, reply)
-            output = b''
-            try:
-                while select.select([fd], [], [], 10)[0]:
-                    data = os.read(fd, 4096)
-                    if not data:
-                        break
-                    output += data
-            except OSError:
-                pass  # Linux returns EIO when the last slave closes.
-            finally:
-                os.close(fd)
-                _, status = os.waitpid(pid, 0)
-            self.assertEqual(output.count(b'Continue? [y/N]'), 1, output)
-            self.assertEqual(status == 0, reply == b'y\n', output)
+            status = self.interactive('cat install.sh | sh', reply)
             self.assertEqual(self.base.exists(), status == 0)
             self.assertEqual((self.root / 'etc/tswg').exists(), status == 0)
+
+    def interactive(self, command, reply):
+        pid, fd = pty.fork()
+        if not pid:
+            os.chdir(self.root)
+            os.execve('/bin/sh', ['sh', '-c', command], self.env)
+        os.write(fd, reply)
+        output = b''
+        try:
+            while select.select([fd], [], [], 10)[0]:
+                data = os.read(fd, 4096)
+                if not data:
+                    break
+                output += data
+        except OSError:
+            pass  # Linux returns EIO when the last slave closes.
+        finally:
+            os.close(fd)
+            _, status = os.waitpid(pid, 0)
+        self.assertEqual(output.count(b'Continue? [y/N]'), 1, output)
+        self.assertEqual(status == 0, reply == b'y\n', output)
+        return status
+
+    def test_interactive_update(self):
+        self.running()
+        self.interactive('sh "$R/usr/sbin/tswg" update', b'n\n')
+        self.assertEqual((self.root/'actions').read_text(), 'start\n')
+        self.interactive('sh "$R/usr/sbin/tswg" update', b'y\n')
+        self.assertIn('rollback=pending', self.call(self.cli, 'status'))
+        self.assertEqual((self.root/'actions').read_text(), 'start\nstop\nstart\n')
 
     def test_internal_guards(self):
         self.put('etc/version.build', '1088')

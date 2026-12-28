@@ -82,6 +82,9 @@ update_ready() {
         fail 'Run tswg disable before changing packages'
     test -r /proc/self/mountinfo || fail 'Cannot inspect mounts'
     if mounted; then fail 'Restore the original provider first'; fi
+    installed_tree
+}
+installed_tree() {
     test "$(readlink /usr/sbin/tswg)" = "$base/tswg" &&
         test "$(readlink /etc/init.d/tswg)" = "$base/init" || fail 'Unexpected tswg links'
     package_tree "$base"

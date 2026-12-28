@@ -63,7 +63,7 @@ exit "$rc"
 
     def invoke(self, *args, data=None, rc=0):
         script = self.script.replace('uname -r', 'echo 5.10.176')
-        for d in ['/tmp/sysinfo', '/etc/', '/usr/lib/opkg']:
+        for d in ['/tmp/sysinfo', '/etc/', '/usr/lib/opkg', '/usr/libexec/']:
             script = script.replace(d, str(self.root) + d)
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'], rc=str(rc))
         if data is None:
@@ -72,6 +72,39 @@ exit "$rc"
         else:
             cmd = ['sh', '-c', script, 'sh', *args]
         return subprocess.run(cmd, cwd=self.root, input=data, env=env, capture_output=True)
+
+    def test_default_and_release_order(self):
+        t = self.packages[0][0]
+        base = self.root/'usr/libexec/tswg'
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.result.read_text().strip(), t['name'] + ' install')
+        self.log.unlink()
+        base.mkdir(parents=True)
+        (base/'.installed').touch()
+        for old, new, expected in [
+            ('0.1.0-alpha.4', '0.1.0-alpha.6', 'update'),
+            ('0.1.0-alpha.6', '0.1.0-alpha.6', 'current'),
+            ('0.1.0-alpha.10', '0.1.0-alpha.9', 'reject'),
+            ('0.1.0-alpha.10', '0.1.0-beta.1', 'update'),
+            ('0.1.0-beta.9', '0.1.0-rc.1', 'update'),
+            ('0.1.0-rc.1', '0.1.0', 'update'),
+            ('0.1.0', '0.1.0-rc.2', 'reject'),
+            ('0.1.0', '0.1.1-alpha.1', 'update'),
+            ('0.1.0-alpha.3', '0.1.0', 'reject'),
+            ('0.0.9', '0.1.0', 'reject'),
+            ('0.1.0-rc.01', '0.1.0', 'reject'),
+            ('0.1.0-unknown', '0.1.0', 'reject'),
+        ]:
+            with self.subTest(old=old, new=new):
+                (base/'tswg').write_text(f"echo profile={t['name']}\necho package=v{old}\n")
+                with patch('build.TAG', 'v'+new):
+                    self.script = bootstrap(self.packages)
+                res = self.invoke()
+                self.assertEqual(res.returncode == 0, expected != 'reject', res.stderr)
+                self.assertEqual(self.log.exists(), expected == 'update')
+                if self.log.exists():
+                    self.assertEqual(self.result.read_text().strip(), t['name'] + ' update')
+                    self.log.unlink()
 
     def test_select(self):
         for t, _ in self.packages:

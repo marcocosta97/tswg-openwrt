@@ -5,12 +5,14 @@
 set -eu
 umask 077
 @DETECT@
+@VERSIONS@
 usage() {
     cat <<'HELP'
 Usage: sh install.sh [install|update|check|verify] [--yes] [FILE|-]
        sh install.sh verify --target MODEL/BUILD [FILE|-]
-Install (default) asks on /dev/tty. --yes skips only that question.
-Update replaces a disabled installation and keeps one local rollback copy.
+With no command, install or upgrade as needed. Use install for a new installation only.
+Update keeps one local rollback copy. An active tunnel will briefly stop.
+Confirm on /dev/tty or explicitly pass --yes.
 Check verifies the package and runs router preflight without installation.
 Verify checks the release SHA-256 only, even off-router. It never executes the file.
 Examples:
@@ -32,6 +34,7 @@ select_package() {
             test "$actual" = "$sum" || continue
         fi
         count=$((count + 1))
+        profile=$id
         asset=$file
         digest=$sum
     done <<'TARGETS'
@@ -45,14 +48,14 @@ TARGETS
 }
 
 main() {
-    action=install input='' target='' yes=''
+    action=auto input='' target='' yes=''
     case "${1:-}" in
         -h|--help|help) usage; exit 0 ;;
         check|install|update|verify) action=$1; shift ;;
     esac
     while test "$#" -gt 0; do
         case "$1" in
-            --yes) case "$action" in install|update) ;; *) fail 'Use --yes with install or update' ;; esac; yes=--yes ;;
+            --yes) case "$action" in auto|install|update) ;; *) fail 'Use --yes with install or update' ;; esac; yes=--yes ;;
             --target) test "$action" = verify && test -z "$target" && test -n "${2:-}" ||
                           fail 'Use verify --target MODEL/BUILD'; target=$2; shift ;;
             -|[!-]*) test -z "$input" || fail 'Expected a single package'; input=$1 ;;
@@ -61,6 +64,35 @@ main() {
         shift
     done
     if test "$action" != verify; then detect; select_package; fi
+    case "$action" in
+        auto|update)
+            base=/usr/libexec/tswg
+            for item in "$base.previous" "$base/.rollback"; do
+                if test -e "$item" || test -L "$item"; then
+                    fail 'Inspect tswg status. Resolve the pending update with tswg confirm or tswg rollback.'
+                fi
+            done
+            if test -d "$base" && test ! -L "$base"; then
+                for item in .installed tswg; do
+                    test -f "$base/$item" && test ! -L "$base/$item" || fail 'Incomplete tswg installation'
+                done
+                test "$(sed -n 's/^[[:space:]]*echo profile=//p' "$base/tswg")" = "$profile" ||
+                    fail 'Incompatible package profile'
+                upgrade_version
+                if test "$order" = same; then
+                    echo "Already up to date ($installed)."
+                    exit 0
+                fi
+                if test "$action" = auto && test -n "$yes"; then
+                    fail 'Use update --yes explicitly to replace an installed version'
+                fi
+                action=update
+            else
+                test ! -e "$base" && test ! -L "$base" || fail 'Unexpected installation path'
+                test "$action" = auto || fail 'No tswg installation to update'
+                action=install
+            fi ;;
+    esac
     command -v sha256sum >/dev/null || fail 'Missing sha256sum'
     if test -z "$input"; then command -v curl >/dev/null || fail 'Install curl or supply a local file'; fi
     tmp=$(mktemp -d /tmp/tswg-download.XXXXXX)
@@ -84,10 +116,9 @@ main() {
     printf '%s  %s\n' "$digest" "$pkg" | sha256sum -c - >/dev/null || fail 'Package SHA-256 mismatch'
     echo 'Package SHA-256 verified.'
     if test "$action" != verify; then
-        # Run just the verified header so the shell never holds the tmpfs bundle open.
-        header=$(LC_ALL=C sed '/^exit 0$/q' "$pkg")
-        sh -c "temporary_bundle=1
-$header" "$pkg" "$action" ${yes:+"$yes"}
+        # GL identifies its daemon by command line. Keep the header out of argv.
+        LC_ALL=C sed '/^exit 0$/q' "$pkg" >"$tmp/installer"
+        sh "$tmp/installer" "$action" ${yes:+"$yes"}
     fi
 }
 

@@ -5,8 +5,8 @@
   "go_options": {"GOMIPS": "softfloat"},
   "userspace_abi": "linux-static-softfloat",
   "base_sha256": "19a0580c38c36a8cf3e827ba4da43f68627724568062729cdd144827d9f5110b",
-  "daemon_sha256": "85f202fd383a697f092390cd14e6042a4674726eeb1ebaa3794652864b9a1295",
-  "agent_sha256": "a039724b4d03789690bb55f3e43aa90bdfa8ee87a0f8dfe7c5e976a1a5f4b877",
+  "daemon_sha256": "ad8059bca13c0efb04c2f8d3d86f508f37744789ad6767c43ac228f5343be35d",
+  "agent_sha256": "e26241c2a64129325f6f9813925b03ebb4b1b1ab0148207f65d72a1b746e68e9",
   "notices": "Go-dependencies.txt",
   "notices_sha256": "bf569b23c59da96ead2c1642c961fd3755cb1bc603d7bfcf03a792999ddfe247"
 }
