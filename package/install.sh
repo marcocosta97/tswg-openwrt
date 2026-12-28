@@ -72,20 +72,29 @@ offset=@OFFSET@
 tmp=$(mktemp -d /tmp/tswg-package.XXXXXX)
 stage=
 publishing=
+# A disconnected terminal must not interrupt the transition or rollback.
+progress() {
+    if test -n "$active"; then
+        (echo "$1" >&8) || :
+    else
+        echo "$1"
+    fi
+}
 # shellcheck disable=SC2329 # EXIT trap
 cleanup() {
     if test -n "$recover"; then
         trap '' INT HUP TERM
         set +e
+        progress 'Restoring the previous version and restarting Tailscale...'
         (set -e; restore_service)
         result=$?
         if test "$result" = 0; then
-            echo 'Update failed. Previous service restarted. Check tswg status.' >&8
+            progress 'Update failed. Previous service restarted. Check tswg status.'
         else
             if test "$(uci -q get tailscale.settings.enabled)" = 0; then
                 uci revert tailscale.settings.enabled
             fi
-            echo 'Automatic recovery failed. Inspect tswg status before continuing.' >&8
+            progress 'Automatic recovery failed. Inspect tswg status before continuing.'
         fi
     fi
     if test -n "$publishing"; then
@@ -116,6 +125,7 @@ if test -n "$active"; then
     flock -w 3 9 || fail 'Transition in progress'
     preflight
     test "$first_version" = "$installed" || fail 'Installed version changed'
+    echo 'Checking the current tunnel and rollback files. This can take a few minutes.'
     begin_update
     check_ram
 fi
@@ -141,20 +151,20 @@ if test -z "$active"; then
     preflight
     test "$first_mode" = "$active" && test "$first_version" = "${installed:-}" || fail 'Installation changed'
 fi
-printf '\n[1/3] Installing packages into staging...\n'
+progress '[1/3] Installing packages into staging...'
 stage=$(mktemp -d /usr/libexec/.tswg.XXXXXX)
 mkdir -p "$stage/usr/libexec/tswg" "$stage/var/lock" "$stage/var/opkg-lists" "$stage/usr/lib/opkg/info" "$stage/etc/opkg" "$stage/tmp"
 cp /usr/lib/opkg/status "$stage/usr/lib/opkg/status"
 cp /usr/lib/opkg/info/*.list "$stage/usr/lib/opkg/info/"
 printf 'dest root /\narch all 1\narch noarch 1\narch @ARCH@ 10\n' >"$tmp/opkg.conf"
 opkg --offline-root "$stage" -f "$tmp/opkg.conf" install "$tmp/@KMOD@" "$tmp/@USER@" "$tmp/@AGENT_PKG@"
-echo '[2/3] Verifying installed files...'
+progress '[2/3] Verifying installed files...'
 (cd "$stage/usr/libexec/tswg" && sha256sum -c - >/dev/null <<'PAYLOAD'
 @PAYLOAD@
 PAYLOAD
 )
 disabled
-echo '[3/3] Installing tswg commands...'
+progress '[3/3] Switching to the verified package...'
 if test ! -e /etc/tswg; then
     mkdir /etc/tswg
     touch /etc/tswg/@MARKER@
@@ -180,10 +190,11 @@ if test "$action" = update; then
     fi
     sync
     if test -n "$active"; then
+        progress 'Restarting Tailscale and checking the tunnel...'
         (attach enable)
         wait_service updated
         recover=
-        echo 'Tunnel restored. Check connectivity from the LAN before running tswg confirm.' >&8 || :
+        progress 'Tunnel restored. Check connectivity from the LAN before running tswg confirm.'
         exit 0
     fi
     echo 'After checking connectivity, run tswg confirm. To revert, turn Tailscale off, run tswg disable, then tswg rollback.'

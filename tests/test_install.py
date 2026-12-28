@@ -202,7 +202,9 @@ class RouterTest(unittest.TestCase):
 
     def test_active_upgrade(self):
         self.running()
-        self.assertIn('Tunnel restored', self.call(self.script, 'update', '--yes'))
+        log = self.call(self.script, 'update', '--yes')
+        steps = ('Stopping Tailscale', '[1/3]', '[2/3]', '[3/3]', 'Restarting Tailscale', 'Tunnel restored')
+        self.assertEqual(sorted(steps, key=log.index), list(steps))
         self.assertIn('rollback=pending', self.call(self.cli, 'status'))
         self.assertTrue(self.original.samefile(self.base / 'agent'))
         self.assertEqual(self.saved.read_text(), 'private-saved')
@@ -222,6 +224,7 @@ class RouterTest(unittest.TestCase):
             with self.subTest(failure=failure):
                 marker = self.put(failure)
                 log = self.call(self.script, 'update', '--yes', ok=False)
+                self.assertIn('Restoring the previous version', log)
                 self.assertIn('Previous service restarted', log)
                 self.assertEqual(old, self.cli.read_bytes())
                 self.assertTrue(self.original.samefile(self.base / 'agent'))
@@ -231,9 +234,18 @@ class RouterTest(unittest.TestCase):
                 marker.unlink(missing_ok=True)
 
     def test_disconnect_while_stopping(self):
+        self.disconnect_update(fail_start=True)
+
+    def test_disconnect_and_finish(self):
+        self.disconnect_update(fail_start=False)
+
+    def disconnect_update(self, fail_start):
+        starts = 3 if fail_start else 2
+        expected = 'v0.1.0-alpha.4' if fail_start else build.TAG
         self.running()
         self.put('disconnect')
-        self.put('fail-start')
+        if fail_start:
+            self.put('fail-start')
         pid, fd = pty.fork()
         if not pid:
             os.chdir(self.root)
@@ -252,12 +264,12 @@ class RouterTest(unittest.TestCase):
             os.close(fd)
             os.waitpid(pid, 0)
         for _ in range(500):
-            if (self.root/'actions').read_text().count('start') == 3 and (self.root/'table').exists():
+            if (self.root/'actions').read_text().count('start') == starts and (self.root/'table').exists():
                 break
             time.sleep(.02)
-        self.assertIn('package=v0.1.0-alpha.4', self.call(self.cli, 'status'))
+        self.assertIn('package=' + expected, self.call(self.cli, 'status'))
         self.assertEqual((self.root/'enabled').read_text().strip(), '1')
-        self.assertEqual((self.root/'actions').read_text().count('start'), 3)
+        self.assertEqual((self.root/'actions').read_text().count('start'), starts)
         self.assertTrue(self.original.samefile(self.base / 'agent'))
 
     def test_stuck_service(self):

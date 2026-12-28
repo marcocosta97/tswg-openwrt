@@ -51,6 +51,7 @@ begin_update() {
     trap '' HUP PIPE
     exec 8>&1 >"$tmp/transition.log" 2>&1
     recover=1
+    progress 'Stopping Tailscale and verifying the update...'
     stop_service
     disabled
 }
