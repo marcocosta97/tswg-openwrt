@@ -40,7 +40,7 @@ def load_target(name, root=ROOT):
     model, build = name.split('/')
     t = read(root / 'targets' / (name + '.json'))
     fields(t, 'board firmware channel build kernel abi arch platform asset revision service start '
-              'marker gl_files crypto depends flash_kib ram_kib module_sha256 config_url '
+              'marker gl_files crypto depends flash_kib update_kib ram_kib module_sha256 config_url '
               'config_sha256 extracted_sha256')
     for key in ('firmware', 'channel', 'arch', 'platform', 'asset'):
         matches(WORD, t[key])
@@ -49,7 +49,7 @@ def load_target(name, root=ROOT):
     matches(re.escape(t['kernel']) + r'-[0-9]+-[0-9a-f]{32}', t['abi'])
     matches(URL, t['config_url'])
     matches(r'\.' + WORD, t['marker'])
-    for key in ('revision', 'flash_kib', 'ram_kib', 'start'):
+    for key in ('revision', 'flash_kib', 'update_kib', 'ram_kib', 'start'):
         require(type(t[key]) is int and t[key] > 0, key)
     require(t['service'] == 'gl-multicall' and 10 <= t['start'] < 80, 'GL service')
     fields(t['gl_files'], '/usr/bin/gl_tailscale /usr/lib/oui-httpd/rpc/tailscale /etc/init.d/tailscale')

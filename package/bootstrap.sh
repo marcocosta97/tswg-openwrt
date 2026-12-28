@@ -7,13 +7,15 @@ umask 077
 @DETECT@
 usage() {
     cat <<'HELP'
-Usage: sh install.sh [install|check|verify] [--yes] [FILE|-]
+Usage: sh install.sh [install|update|check|verify] [--yes] [FILE|-]
        sh install.sh verify --target MODEL/BUILD [FILE|-]
 Install (default) asks on /dev/tty. --yes skips only that question.
+Update replaces a disabled installation and keeps one local rollback copy.
 Check verifies the package and runs router preflight without installation.
 Verify checks the release SHA-256 only, even off-router. It never executes the file.
 Examples:
   curl -fsSL https://tswg.mcosta.it/install.sh | sh -s -- check
+  sh install.sh update
   sh install.sh verify - < package.run
   sh install.sh install --yes package.run
 HELP
@@ -46,11 +48,11 @@ main() {
     action=install input='' target='' yes=''
     case "${1:-}" in
         -h|--help|help) usage; exit 0 ;;
-        check|install|verify) action=$1; shift ;;
+        check|install|update|verify) action=$1; shift ;;
     esac
     while test "$#" -gt 0; do
         case "$1" in
-            --yes) test "$action" = install || fail 'Use --yes with install'; yes=--yes ;;
+            --yes) case "$action" in install|update) ;; *) fail 'Use --yes with install or update' ;; esac; yes=--yes ;;
             --target) test "$action" = verify && test -z "$target" && test -n "${2:-}" ||
                           fail 'Use verify --target MODEL/BUILD'; target=$2; shift ;;
             -|[!-]*) test -z "$input" || fail 'Expected a single package'; input=$1 ;;

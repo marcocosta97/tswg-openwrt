@@ -29,13 +29,15 @@ detect() {
 }
 usage() {
     cat <<'HELP'
-Usage: sh install.sh [install|check|verify] [--yes] [FILE|-]
+Usage: sh install.sh [install|update|check|verify] [--yes] [FILE|-]
        sh install.sh verify --target MODEL/BUILD [FILE|-]
 Install (default) asks on /dev/tty. --yes skips only that question.
+Update replaces a disabled installation and keeps one local rollback copy.
 Check verifies the package and runs router preflight without installation.
 Verify checks the release SHA-256 only, even off-router. It never executes the file.
 Examples:
   curl -fsSL https://tswg.mcosta.it/install.sh | sh -s -- check
+  sh install.sh update
   sh install.sh verify - < package.run
   sh install.sh install --yes package.run
 HELP
@@ -55,7 +57,7 @@ select_package() {
         asset=$file
         digest=$sum
     done <<'TARGETS'
-gl-mg1300/1087 mango-1087-alpha4.run 2774127ed54115378668a849f4a2249db65c0405c76f857023a3ecbed3a9f961 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
+gl-mg1300/1087 mango-1087-alpha5.run d62b5144696b3bb655510c78b09eff54915372d8f7225374261f3307e634bdd5 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
 TARGETS
     case "$count" in
         1) ;;
@@ -68,11 +70,11 @@ main() {
     action=install input='' target='' yes=''
     case "${1:-}" in
         -h|--help|help) usage; exit 0 ;;
-        check|install|verify) action=$1; shift ;;
+        check|install|update|verify) action=$1; shift ;;
     esac
     while test "$#" -gt 0; do
         case "$1" in
-            --yes) test "$action" = install || fail 'Use --yes with install'; yes=--yes ;;
+            --yes) case "$action" in install|update) ;; *) fail 'Use --yes with install or update' ;; esac; yes=--yes ;;
             --target) test "$action" = verify && test -z "$target" && test -n "${2:-}" ||
                           fail 'Use verify --target MODEL/BUILD'; target=$2; shift ;;
             -|[!-]*) test -z "$input" || fail 'Expected a single package'; input=$1 ;;
@@ -94,7 +96,7 @@ main() {
     fi
     if test "$action" = verify; then select_package; fi
     if test -z "$input"; then
-        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.4/$asset
+        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.5/$asset
         printf '\nDownloading %s\n' "$asset"
         meter=-s
         if test -t 2; then meter=--progress-bar; fi

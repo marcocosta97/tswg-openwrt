@@ -54,3 +54,38 @@ disabled() {
     test "$(uci -q get tailscale.settings.enabled || echo 0)" = 0 || fail 'Turn off Tailscale in the GL.iNet panel first'
     idle
 }
+
+previous=$base.previous
+# Only exchange complete, local packages. No account files belong in either tree.
+package_tree() {
+    test -d "$1" && test ! -L "$1" || fail 'Expected a local tswg directory'
+    for file in .installed NOTICE agent init tswg tswg.ko tswgd; do
+        test -f "$1/$file" && test ! -L "$1/$file" || fail "Invalid package file: $file"
+    done
+    # Alpha 4 shipped an empty .installed marker. Read its literal status
+    # fields without executing the previous script under the admin lock.
+    test "$(sed -n 's/^[[:space:]]*echo profile=//p' "$1/tswg")" = '@NAME@' ||
+        fail 'Incompatible package profile'
+    for path in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        if test ! -e "$path" && test ! -L "$path"; then continue; fi
+        case "${path##*/}" in
+            .installed|NOTICE|agent|init|tswg|tswg.ko|tswgd) ;;
+            .original) test -f "$path" && test ! -L "$path" || fail 'Invalid original provider record' ;;
+            .rollback) test "$1" = "$base" || fail 'Unexpected rollback marker' ;;
+            *) fail 'Unexpected file in tswg directory' ;;
+        esac
+    done
+}
+update_ready() {
+    disabled
+    test ! -e "$boot" && test ! -L "$boot" && test ! -e /sys/module/tswg ||
+        fail 'Run tswg disable before changing packages'
+    test -r /proc/self/mountinfo || fail 'Cannot inspect mounts'
+    if mounted; then fail 'Restore the original provider first'; fi
+    test "$(readlink /usr/sbin/tswg)" = "$base/tswg" &&
+        test "$(readlink /etc/init.d/tswg)" = "$base/init" || fail 'Unexpected tswg links'
+    package_tree "$base"
+}
+package_digest() {
+    (cd "$1" && sha256sum NOTICE agent init tswg tswg.ko tswgd)
+}

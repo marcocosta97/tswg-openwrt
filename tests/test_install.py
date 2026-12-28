@@ -58,7 +58,7 @@ mkdir "$R/sys/module/$name"
 echo live > "$R/sys/module/$name/initstate"''',
     'rmmod': 'rm "$R/sys/module/$1/initstate"; rmdir "$R/sys/module/$1"',
     'opkg': '''test "$1" = --offline-root
-for pkg in "$6" "$7"; do
+for pkg in "$6" "$7" "$8"; do
     tar -xOf "$pkg" ./data.tar.gz | tar -xz -C "$2"
 done
 if test -e "$R/interrupt"; then echo invalid >> "$2/usr/libexec/tswg/NOTICE"; fi''',
@@ -66,9 +66,17 @@ if test -e "$R/interrupt"; then echo invalid >> "$2/usr/libexec/tswg/NOTICE"; fi
 }
 
 
+# The Go suite tests the actual Linux exchange. Here the stand-in also
+# lets the installer exercise a filesystem that rejects it.
 AGENT = b"""#!/bin/sh
 set -eu
 if test "$1" = --tswg-status; then echo exit_node=online; exit 0; fi
+test "$1" = --tswg-exchange
+test ! -e "$R/no-exchange"
+cd "$R/usr/libexec"
+mv tswg temp
+mv tswg.previous tswg
+mv temp tswg.previous
 """
 
 
@@ -137,11 +145,84 @@ class RouterTest(unittest.TestCase):
         self.assertNotIn('private-', output)
         return output
 
+    def previous_install(self):
+        self.call(self.script, 'install', '--yes')
+        script = self.base / 'tswg'
+        script.write_text(script.read_text().replace(build.TAG, 'v0.1.0-alpha.4'))
+        self.saved = self.put('etc/tswg/tailscaled.state', 'private-saved')
+        self.previous = self.base.with_name('tswg.previous')
+        return script.read_bytes()
+
+    def test_update_and_rollback(self):
+        old = self.previous_install()
+        self.call(self.cli, 'enable')
+        self.call(self.script, 'update', '--yes', ok=False)
+        self.call(self.cli, 'disable')
+        self.call(self.script, 'update', '--yes')
+        self.assertIn('rollback=pending', self.call(self.cli, 'status'))
+        self.call(self.cli, 'uninstall', ok=False)
+        self.call(self.cli, 'confirm', ok=False)
+        self.call(self.cli, 'enable')
+        self.call(self.cli, 'rollback', ok=False)
+        self.call(self.cli, 'disable')
+        self.call(self.cli, 'rollback')
+        self.assertEqual(old, self.cli.read_bytes())
+        self.assertFalse(self.previous.exists())
+        self.assertEqual(self.saved.read_text(), 'private-saved')
+        self.call(self.cli, 'enable')
+
+    def test_update_confirm(self):
+        self.previous_install()
+        self.call(self.script, 'update', '--yes')
+        self.call(self.cli, 'enable')
+        self.call(self.cli, 'confirm')
+        self.assertFalse(self.previous.exists())
+        self.assertEqual(self.saved.read_text(), 'private-saved')
+        self.call(self.cli, 'disable')
+        self.assertIn('newer compatible', self.call(self.script, 'update', '--yes', ok=False))
+        self.call(self.cli, 'uninstall')
+
+    def test_update_failures(self):
+        old = self.previous_install()
+        for failure in ['interrupt', 'no-exchange']:
+            marker = self.put(failure)
+            self.call(self.script, 'update', '--yes', ok=False)
+            marker.unlink()
+            self.assertEqual(self.cli.read_bytes(), old)
+            self.assertFalse(self.previous.exists())
+        self.put('bin/df', '#!/bin/sh\necho "disk 100000 0 20000"\n', 0o755)
+        self.assertIn('free flash', self.call(self.script, 'update', '--yes', ok=False))
+        self.assertEqual(self.cli.read_bytes(), old)
+
+    def test_update_entrypoint(self):
+        self.previous_install()
+        # The fixture's curl supplies this release and its matching bootstrap.
+        self.assertIn('No controlling terminal', self.call(self.cli, 'update', ok=False))
+        self.assertFalse(self.previous.exists())
+        self.assertFalse(list((self.root / 'tmp').glob('tswg-update.*')))
+        extra = self.put('usr/libexec/tswg/unrelated', 'keep')
+        self.assertIn('Unexpected file', self.call(self.script, 'update', '--yes', ok=False))
+        self.assertEqual(extra.read_text(), 'keep')
+
     def test_boot_fallback_warning(self):
         self.call(self.script, 'install', '--yes')
         self.call(self.cli, 'enable')
         self.call(self.cli, 'detach')
         self.assertIn('warning=boot_provider_mismatch', self.call(self.cli, 'status'))
+
+    def test_install_preserves_orphaned_backup(self):
+        saved = self.put('usr/libexec/tswg.previous/NOTICE', 'keep')
+        self.assertIn('pending update', self.call(self.script, 'install', '--yes', ok=False))
+        self.assertEqual(saved.read_text(), 'keep')
+        self.assertFalse(self.base.exists())
+
+    def test_rollback_integrity(self):
+        self.previous_install()
+        self.call(self.script, 'update', '--yes')
+        (self.previous / 'tswgd').write_text('changed')
+        self.assertIn('Rollback package changed', self.call(self.cli, 'rollback', ok=False))
+        self.assertIn(build.TAG, self.call(self.cli, 'status'))
+        self.assertTrue(self.previous.exists())
 
     def test_stock(self):
         link = self.root / 'usr/sbin/tailscale'

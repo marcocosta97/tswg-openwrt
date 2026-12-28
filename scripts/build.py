@@ -13,7 +13,7 @@ import tarfile
 from profiles import KEYS, ROOT, load_target, validate
 
 HERE = ROOT / 'package'
-TAG = 'v0.1.0-alpha.4'
+TAG = 'v0.1.0-alpha.5'
 
 
 def kernel_deps(t):
@@ -122,10 +122,14 @@ def build(target, module, daemon, agent, out):
         raise FileExistsError(bundle)
     out.mkdir()
     kmod = package(target, out, 'kmod-tswg', ['tswg.ko'], kernel_deps(target), files)
-    user = package(target, out, 'tailscale-tswg', ['tswgd', 'agent', 'init', 'tswg', 'NOTICE'],
+    # opkg checks each IPK's uncompressed size against free flash before UBIFS compression.
+    user = package(target, out, 'tailscale-tswg', ['tswgd'],
                    f"kmod-tswg (= {target['version']})", files)
-    archives = {p.name: p.read_bytes() for p in (kmod, user)}
+    agent_pkg = package(target, out, 'tswg-agent', ['agent', 'init', 'tswg', 'NOTICE'],
+                        f"tailscale-tswg (= {target['version']})", files)
+    archives = {p.name: p.read_bytes() for p in (kmod, user, agent_pkg)}
     script = render(target, 'install.sh', kmod=kmod.name, user=user.name, kmod_size=kmod.stat().st_size,
+                    agent_pkg=agent_pkg.name, user_size=user.stat().st_size,
                     archives=manifest(archives), payload=manifest(files))
     offset = str(len(script.encode()) + 1).ljust(len('@OFFSET@'))
     header = script.replace('@OFFSET@', offset).encode()

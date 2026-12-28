@@ -76,6 +76,8 @@ class BuildTest(unittest.TestCase):
                         self.assertIn('kernel (= ' + self.target['abi'] + ')', meta)
                         for dep in self.target['depends']:
                             self.assertIn(dep, meta)
+                    elif package.name.startswith('tswg-agent_'):
+                        self.assertIn('tailscale-tswg (= ' + self.target['version'] + ')', meta)
                     else:
                         self.assertIn('kmod-tswg (= ' + self.target['version'] + ')', meta)
                     preinst = control.extractfile('./preinst').read()
@@ -86,6 +88,8 @@ class BuildTest(unittest.TestCase):
                     for entry in tar:
                         self.assertTrue(entry.name.startswith('./usr/libexec/tswg/'))
                         name = Path(entry.name).name
+                        if name in ('agent', 'tswgd'):
+                            self.assertEqual(package.name.startswith('tswg-agent_'), name == 'agent')
                         self.assertEqual(entry.mode, 0o644 if name in ('tswg.ko', 'NOTICE') else 0o755)
                         files[name] = tar.extractfile(entry).read()
                         self.assertIn(sha256(files[name]).hexdigest()+'  '+name, header)

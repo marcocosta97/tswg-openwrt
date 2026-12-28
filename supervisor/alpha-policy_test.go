@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -375,5 +376,30 @@ func TestDuplicateGrants(t *testing.T) {
 	}
 	if rules, err := grants(&s, k, false, now); err == nil || rules != "" {
 		t.Fatal("oversize filter accepted")
+	}
+}
+
+func TestExchangePackages(t *testing.T) {
+	d := t.TempDir()
+	old, next := d+"/tswg", d+"/tswg.previous"
+	if err := os.Mkdir(old, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old+"/original", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := exchangePackages(d); err == nil {
+		t.Fatal("missing candidate")
+	}
+	if err := os.Mkdir(next, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{next, old} {
+		if err := exchangePackages(d); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(want + "/original"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

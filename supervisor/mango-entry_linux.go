@@ -23,6 +23,9 @@ func launch(ctx context.Context) error {
 	if len(os.Args) == 2 && (os.Args[1] == "--cleanup" || os.Args[1] == "--version" || os.Args[1] == "version") {
 		return syscall.Exec(binary, os.Args, os.Environ())
 	}
+	if len(os.Args) == 2 && filepath.Base(os.Args[0]) == "agent" && os.Args[1] == "--tswg-exchange" {
+		return exchangePackages("/usr/libexec")
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--tswg-status" {
 		diagnostics(ctx)
 		return nil

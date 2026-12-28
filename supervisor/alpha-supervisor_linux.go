@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"tailscale.com/client/local"
 	"tailscale.com/wgengine/tswg"
 )
@@ -134,6 +136,12 @@ func (r policyReport) summary(err error, now time.Time) string {
 		age = fmt.Sprintf("%ds", int64(now.Sub(r.handshake)/time.Second))
 	}
 	return fmt.Sprintf("exit_node=%s\nconnection=%s\nlast_handshake=%s\npolicy=%s\nrestricted_peers=%d", r.exit, r.path, age, reason, r.skipped)
+}
+
+// Both trees must already exist on the same filesystem. Never fall back
+// to two renames: a power loss between them would break both CLI symlinks.
+func exchangePackages(dir string) error {
+	return unix.Renameat2(unix.AT_FDCWD, dir+"/tswg", unix.AT_FDCWD, dir+"/tswg.previous", unix.RENAME_EXCHANGE)
 }
 
 func diagnostics(ctx context.Context) {
