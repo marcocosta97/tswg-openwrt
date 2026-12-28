@@ -1771,7 +1771,20 @@ SPDX-License-Identifier: BSD-3-Clause
  
  	// Set up publishers and subscribers. Subscribe calls must return before
  	// NewConn otherwise published events can be missed.
-@@ -1978,6 +1992,11 @@
+@@ -1961,6 +1975,12 @@
+ 		return false, false
+ 	}
+ 
++	// The shared kernel socket consumes direct WireGuard traffic. Only peer
++	// relays need reinjection here, or plain UDP can loop through the bridge.
++	if c.kernelWGRecv != nil && !src.vni.IsSet() {
++		return false, false
++	}
++
+ 	// geneveInclusivePacketLen holds the packet length prior to any potential
+ 	// Geneve header stripping.
+ 	geneveInclusivePacketLen := len(b)
+@@ -1978,6 +1998,11 @@
  		c.mu.Lock()
  		de, ok := c.peerMap.endpointForEpAddr(src)
  		c.mu.Unlock()
@@ -1783,7 +1796,7 @@ SPDX-License-Identifier: BSD-3-Clause
  		if !ok {
  			// TODO(jwhited): reuse [lazyEndpoint] across calls to receiveIP()
  			//  for the same batch & [epAddr] src.
-@@ -1996,6 +2015,10 @@
+@@ -1996,6 +2021,10 @@
  		if update := c.connCounter.Load(); update != nil {
  			update(0, netip.AddrPortFrom(ep.nodeAddr, 0), ipp, 1, geneveInclusivePacketLen, true)
  		}
@@ -1794,7 +1807,7 @@ SPDX-License-Identifier: BSD-3-Clause
  	}
  	if src.vni.IsSet() && (connNoted || looksLikeInitiationMsg(b)) {
  		// connNoted is periodic, but we also want to verify if the peer is who
-@@ -4015,6 +4038,7 @@
+@@ -4015,6 +4044,7 @@
  		if network == "udp4" {
  			c.health.SetUDP4Unbound(false)
  		}
@@ -1802,6 +1815,45 @@ SPDX-License-Identifier: BSD-3-Clause
  		return nil
  	}
  
+--- a/wgengine/magicsock/magicsock_test.go
++++ b/wgengine/magicsock/magicsock_test.go
+@@ -5359,3 +5359,36 @@
+ 		}
+ 	})
+ }
++
++func TestTSWGReceiveIP(t *testing.T) {
++	c := &Conn{peerMap: newPeerMap()}
++	c.havePrivateKey.Store(true)
++	var received [][]byte
++	c.kernelWGRecv = func(_ key.NodePublic, b []byte) { received = append(received, b) }
++	receive := func(b []byte, addr string) {
++		t.Helper()
++		var cache epAddrEndpointCache
++		rp := wgconn.ReceivedPacket{Size: len(b)}
++		if _, ok := c.receiveIP(b, netip.MustParseAddrPort(addr), &cache, &rp); ok {
++			t.Fatal("kernel traffic returned to userspace WireGuard")
++		}
++	}
++	receive([]byte{0}, "127.0.0.1:1234")
++	receive([]byte("unrelated UDP"), "192.0.2.1:1234")
++	if len(received) != 0 {
++		t.Errorf("passed %d plain UDP packets back to the shared socket", len(received))
++	}
++	received = nil
++	b := make([]byte, packet.GeneveFixedHeaderLength+device.MessageInitiationSize)
++	h := packet.GeneveHeader{Protocol: packet.GeneveProtocolWireGuard}
++	h.VNI.Set(1)
++	if err := h.Encode(b); err != nil {
++		t.Fatal(err)
++	}
++	payload := b[packet.GeneveFixedHeaderLength:]
++	binary.LittleEndian.PutUint32(payload, device.MessageInitiationType)
++	receive(b, "192.0.2.1:1234")
++	if len(received) != 1 || !bytes.Equal(received[0], payload) {
++		t.Fatal("expected exactly one decapsulated peer relay packet")
++	}
++}
 --- a/wgengine/magicsock/peermap.go
 +++ b/wgengine/magicsock/peermap.go
 @@ -157,6 +157,7 @@
