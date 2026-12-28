@@ -72,14 +72,16 @@ func TestIndependentGrants(t *testing.T) {
 func TestRejectInvalidSnapshot(t *testing.T) {
 	now := time.Now()
 	for name, change := range map[string]func(*alphaMap){
-		"cached":         func(s *alphaMap) { s.Cached = true },
-		"duplicate peer": func(s *alphaMap) { s.Peers = append(s.Peers, s.Peers[0]) },
-		"wrong key":      func(s *alphaMap) { s.Peers[0].Key = key.NewNode().Public() },
-		"expired":        func(s *alphaMap) { s.Peers[0].KeyExpiry = now.Add(time.Second) },
-		"jailed":         func(s *alphaMap) { s.Peers[0].IsJailed = true },
-		"unauthorized":   func(s *alphaMap) { s.SelfNode.MachineAuthorized = false },
-		"overlap":        func(s *alphaMap) { s.SelfNode.Addresses = s.Peers[0].Addresses },
-		"rewritten":      func(s *alphaMap) { s.Peers[0].SelfNodeV4MasqAddrForThisPeer = new(netip.Addr) },
+		"single-stack client": func(s *alphaMap) { s.SelfNode.Addresses = s.SelfNode.Addresses[:1] },
+		"single-stack exit":   func(s *alphaMap) { s.Peers[0].Addresses = s.Peers[0].Addresses[:1] },
+		"cached":              func(s *alphaMap) { s.Cached = true },
+		"duplicate peer":      func(s *alphaMap) { s.Peers = append(s.Peers, s.Peers[0]) },
+		"wrong key":           func(s *alphaMap) { s.Peers[0].Key = key.NewNode().Public() },
+		"expired":             func(s *alphaMap) { s.Peers[0].KeyExpiry = now.Add(time.Second) },
+		"jailed":              func(s *alphaMap) { s.Peers[0].IsJailed = true },
+		"unauthorized":        func(s *alphaMap) { s.SelfNode.MachineAuthorized = false },
+		"overlap":             func(s *alphaMap) { s.SelfNode.Addresses = s.Peers[0].Addresses },
+		"rewritten":           func(s *alphaMap) { s.Peers[0].SelfNodeV4MasqAddrForThisPeer = new(netip.Addr) },
 		"unmasked route": func(s *alphaMap) {
 			s.Peers[0].AllowedIPs = append(s.Peers[0].AllowedIPs, netip.MustParsePrefix("10.1.2.3/8"))
 		},
@@ -337,6 +339,22 @@ func TestRestrictedPeerAndDiagnostics(t *testing.T) {
 		}
 		*flag = false
 	}
+	for i := range other.Addresses {
+		s.Peers[1].Addresses = other.Addresses[i : i+1]
+		dev.Peers[1].AllowedIPs = s.Peers[1].Addresses
+		var report policyReport
+		rules, err := evaluate(t.Context(), c, "", dev, &report)
+		if err != nil || report.skipped != 1 || strings.Count(rules, "\n") != 6 ||
+			strings.Contains(rules, other.Addresses[i].Addr().String()+" ") {
+			t.Fatalf("single-stack peer affected grants: %v %q", err, rules)
+		}
+		dev.Peers[1].AllowedIPs = nil
+		if rules, err := current(t.Context(), c, "", dev); err == nil || rules != "" {
+			t.Fatal("missing single-stack host route accepted")
+		}
+	}
+	s.Peers[1] = other
+	dev.Peers[1].AllowedIPs = other.Addresses
 	dev.Peers[0].Endpoint = netip.MustParseAddrPort("127.0.0.1:1234")
 	prefs.ShieldsUp = true
 	r := policyReport{}

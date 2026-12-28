@@ -31,12 +31,16 @@ func expired(n *tailcfg.Node, now time.Time) bool {
 	return n.Expired || !n.KeyExpiry.IsZero() && !n.KeyExpiry.After(now.Add(6*time.Second))
 }
 
-func hostPair(n *tailcfg.Node, remote bool, now time.Time) bool {
+func validHost(n *tailcfg.Node, remote bool, now time.Time) bool {
 	// MachineAuthorized is the local machine status. The control server
 	// omits it on remote peers. current verifies their host routes by key.
 	if (!remote && !n.MachineAuthorized) || n.Key.IsZero() || expired(n, now) ||
-		!remote && restricted(n) || n.SelfNodeV4MasqAddrForThisPeer != nil || n.SelfNodeV6MasqAddrForThisPeer != nil ||
-		len(n.Addresses) != 2 || !n.Addresses[0].Addr().Is4() || !n.Addresses[1].Addr().Is6() {
+		!remote && restricted(n) || n.SelfNodeV4MasqAddrForThisPeer != nil || n.SelfNodeV6MasqAddrForThisPeer != nil {
+		return false
+	}
+	// A single-stack peer is checked for collisions but receives no grants.
+	if len(n.Addresses) != 1 && (len(n.Addresses) != 2 ||
+		!n.Addresses[0].Addr().Is4() || !n.Addresses[1].Addr().Is6()) {
 		return false
 	}
 	for _, p := range n.Addresses {
@@ -57,12 +61,12 @@ func hostPair(n *tailcfg.Node, remote bool, now time.Time) bool {
 // Never grant application or control traffic to restricted peers. Still
 // validate their keys, addresses and route ownership before excluding them.
 func restricted(n *tailcfg.Node) bool {
-	return n.IsJailed || n.IsWireGuardOnly || n.UnsignedPeerAPIOnly
+	return len(n.Addresses) == 1 || n.IsJailed || n.IsWireGuardOnly || n.UnsignedPeerAPIOnly
 }
 
 func grants(snapshot *alphaMap, peerKey string, shields bool, now time.Time) (string, error) {
 	self := &snapshot.SelfNode
-	if snapshot.Cached || !hostPair(self, false, now) {
+	if snapshot.Cached || !validHost(self, false, now) {
 		return "", errors.New("unverified client")
 	}
 	keys := map[key.NodePublic]bool{self.Key: true}
@@ -71,7 +75,7 @@ func grants(snapshot *alphaMap, peerKey string, shields bool, now time.Time) (st
 	for i := range snapshot.Peers {
 		peer := &snapshot.Peers[i]
 		exit := peer.Key.String() == peerKey
-		if keys[peer.Key] || !hostPair(peer, true, now) || exit && restricted(peer) {
+		if keys[peer.Key] || !validHost(peer, true, now) || exit && restricted(peer) {
 			return "", errors.New("unverified peer")
 		}
 		keys[peer.Key] = true
