@@ -20,11 +20,32 @@ jobs:
           persist-credentials: false
 
       - name: Test packaging and bootstrap
-        run: python3 -B -m unittest discover -s tests
+        run: |
+          python3 -B -m unittest discover -s tests
+          python3 -B tests/legacy.py
+          sh -n tests/test_process.sh
+
+      - name: Check firewall startup rules in an isolated network namespace
+        run: |
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y nftables
+          fi
+          sudo unshare -n sh tests/test_barrier.sh < supervisor/alpha-supervisor_linux.go
 
       - name: Identify compilation inputs
         id: profiles
         run: ./scripts/build.sh --all --step cache-keys >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go dependencies and compilation inputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            out/inputs/*/go.tar.gz
+            out/inputs/*/ts.tar.gz
+          key: go-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/inputs', 'scripts/tswg.patch') }}
 
       - name: Cache Tailscale and supervisor
         id: userspace
@@ -51,9 +72,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y bc bison flex libelf-dev libssl-dev
 
-      - name: Build Tailscale and supervisor
-        if: steps.userspace.outputs.cache-hit != 'true'
-        run: ./scripts/build.sh --all --step userspace
+      - name: Test patched Tailscale and supervisor, building missing binaries
+        run: |
+          step=userspace
+          if [ "${{ steps.userspace.outputs.cache-hit }}" = true ]; then step=test; fi
+          ./scripts/build.sh --all --step "$step"
 
       - name: Build kernel modules
         if: steps.kernel.outputs.cache-hit != 'true'

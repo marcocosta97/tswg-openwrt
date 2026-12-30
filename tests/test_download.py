@@ -184,6 +184,21 @@ exit "$rc"
         more = release.profile_keys([target, self.packages[1][0]])
         self.assertTrue(all(more[k] != keys[k] for k in keys))
 
+    def test_cached_userspace_runs_same_tests(self):
+        calls = []
+        for step in ('test', 'userspace'):
+            args = ['build.sh', '--all', '--step', step, '--out', str(self.root)]
+            with patch.object(sys, 'argv', args), patch.object(release, 'fetch'), \
+                    patch.object(release, 'run') as run, patch.object(release, 'userspace') as compiler, \
+                    patch.object(release, 'verified'), patch.object(release.shutil, 'copy2'):
+                release.main()
+                self.assertEqual(compiler.called, step == 'userspace')
+                calls.append([c.args for c in run.call_args_list if c.args[:2] == ('go', 'test')])
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(len(calls[0]), 2)
+        self.assertIn('./wgengine/router/osrouter', calls[0][1])
+        self.assertIn('TestRouteDevServiceTUN', ' '.join(calls[0][1]))
+
     def test_shared_userspace(self):
         targets = [t for t, _ in self.packages]
         def compile_once(t, ts, path, env):

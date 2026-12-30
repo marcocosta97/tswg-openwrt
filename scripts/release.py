@@ -110,10 +110,10 @@ def compile_userspace(targets, out, cache):
         env = dict(os.environ, GOROOT=str(work / 'go'), PATH=str(work / 'go/bin') + ':' + os.environ['PATH'],
                    GOTOOLCHAIN='local', GOFLAGS='-mod=readonly', CGO_ENABLED='0')
         sup = ROOT / 'supervisor'
-        run('go', 'test', sup / 'alpha-policy.go', sup / 'alpha-supervisor_linux.go',
+        run('go', 'test', '-count=1', sup / 'alpha-policy.go', sup / 'alpha-supervisor_linux.go',
             sup / 'alpha-policy_test.go', cwd=ts, env=env)
-        run('go', 'test', '-run', '^(TestTSWG|TestUDPSockets)', './wgengine', './wgengine/magicsock',
-            cwd=ts, env=env)
+        run('go', 'test', '-count=1', '-run', '^(TestTSWG|TestUDPSockets|TestRouteDevServiceTUN$)',
+            './wgengine', './wgengine/magicsock', './wgengine/router/osrouter', cwd=ts, env=env)
         built = {}
         for t in targets:
             key = variant(t)
@@ -161,7 +161,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('targets', nargs='*', metavar='MODEL/BUILD')
     parser.add_argument('--all', action='store_true', help='all tracked target profiles')
-    parser.add_argument('--step', choices=['userspace', 'kernel', 'package', 'cache-keys'])
+    parser.add_argument('--step', choices=['test', 'userspace', 'kernel', 'package', 'cache-keys'])
     parser.add_argument('--out', type=Path, default=ROOT / 'out')
     args = parser.parse_args()
     require(args.all != bool(args.targets), 'specify targets or --all')
@@ -181,8 +181,9 @@ def main():
     if commit and (out / 'dist').exists():
         parser.error('dist already exists. Choose a fresh --out directory')
     cache = ROOT / 'out/inputs'
-    if args.step in (None, 'userspace'):
-        compile_userspace(targets, out, cache)
+    if args.step in (None, 'test', 'userspace'):
+        # Test the same patched sources on a cache hit without producing new binaries.
+        compile_userspace([] if args.step == 'test' else targets, out, cache)
     if args.step in (None, 'kernel'):
         for t in targets:
             files = pins(ROOT / 'kernel' / t['platform'] / 'inputs')
