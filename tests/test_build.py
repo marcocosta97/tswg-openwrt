@@ -98,7 +98,7 @@ class BuildTest(unittest.TestCase):
         for credit in (b'2026 Marco Costa', b'Tailscale Inc', b'Jason A. Donenfeld',
                        b'GNU GENERAL PUBLIC LICENSE', b'github.com/tailscale/wireguard-go@'):
             self.assertIn(credit, files['NOTICE'])
-        self.assertIn(b'"$base/NOTICE"', files['tswg'])
+        self.assertIn(b'"$removing/NOTICE"', files['tswg'])
         for name in ('tswg', 'init'):
             subprocess.run(['sh', '-n'], input=files[name], check=True)
         self.assertEqual([files[n] for n in ('tswg.ko','tswgd','agent')], self.inputs)

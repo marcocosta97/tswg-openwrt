@@ -8,11 +8,12 @@ umask 077
 @VERSIONS@
 usage() {
     cat <<'HELP'
-Usage: sh install.sh [install|update|check|verify] [--yes] [FILE|-]
+Usage: sh install.sh [install|update|recover|check|verify] [--yes] [FILE|-]
        sh install.sh verify --target MODEL/BUILD [FILE|-]
 With no command, install or upgrade as needed. Use install for a new installation only.
 Update keeps one local rollback copy. An active tunnel will briefly stop.
 Confirm on /dev/tty or explicitly pass --yes.
+Recover repairs interrupted cleanup without changing logins or selecting a provider.
 Check verifies the package and runs router preflight without installation.
 Verify checks the release SHA-256 only, even off-router. It never executes the file.
 Examples:
@@ -51,7 +52,7 @@ main() {
     action=auto input='' target='' yes=''
     case "${1:-}" in
         -h|--help|help) usage; exit 0 ;;
-        check|install|update|verify) action=$1; shift ;;
+        check|install|update|recover|verify) action=$1; shift ;;
     esac
     while test "$#" -gt 0; do
         case "$1" in
@@ -67,9 +68,9 @@ main() {
     case "$action" in
         auto|update)
             base=/usr/libexec/tswg
-            for item in "$base.previous" "$base/.rollback"; do
+            for item in "$base.previous" "$base/.rollback" "$base.removing"; do
                 if test -e "$item" || test -L "$item"; then
-                    fail 'Inspect tswg status. Resolve the pending update with tswg confirm or tswg rollback.'
+                    fail 'Inspect tswg status. Use tswg confirm or tswg rollback for a pending update. For interrupted cleanup run sh install.sh recover.'
                 fi
             done
             if test -d "$base" && test ! -L "$base"; then

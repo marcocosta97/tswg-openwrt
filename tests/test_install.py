@@ -350,6 +350,100 @@ class RouterTest(unittest.TestCase):
         self.assertIn('Unexpected file', self.call(self.script, 'update', '--yes', ok=False))
         self.assertEqual(extra.read_text(), 'keep')
 
+    def test_recover_exchange_boundaries(self):
+        original = self.previous_install()
+        self.call(self.script, 'update', '--yes')
+        self.assertIn('Update pending', self.call(self.cli, 'recover'))
+        # Before activation and immediately after rollback the trees are identical.
+        self.call(self.base / 'agent', '--tswg-exchange')
+        self.assertIn('rollback=incomplete', self.call(self.cli, 'status'))
+        self.call(self.script, 'recover')
+        self.call(self.script, 'recover')
+        self.assertFalse(self.previous.exists())
+        self.assertEqual(self.cli.read_bytes(), original)
+        self.call(self.script, 'update', '--yes')
+        self.previous.rename(self.root/'already-removed')
+        self.assertIn('no longer available', self.call(self.cli, 'recover'))
+        self.call(self.cli, 'recover')
+        self.assertFalse((self.base/'.rollback').exists())
+        self.assertEqual(self.saved.read_text(), 'private-saved')
+
+    def test_recovery_preserves_ambiguous_files(self):
+        self.previous_install()
+        self.call(self.script, 'update', '--yes')
+        self.call(self.base / 'agent', '--tswg-exchange')
+        marker = self.previous/'.rollback'
+        saved = marker.read_bytes()
+        marker.write_text('unknown')
+        self.call(self.script, 'recover', ok=False)
+        self.assertEqual(marker.read_text(), 'unknown')
+        marker.write_bytes(saved)
+        (self.previous/'.installed').write_bytes(b'')
+        self.assertIn('preserved', self.call(self.script, 'recover'))
+        retained, = self.base.parent.glob('.tswg-saved.*/package')
+        self.assertEqual((retained/'.rollback').read_bytes(), saved)
+        self.assertTrue(self.cli.exists())
+
+    def test_uninstall_preflight(self):
+        self.previous_install()
+        self.call(self.cli, 'enable')
+        extra = self.base/'unrelated'
+        extra.write_text('keep')
+        self.call(self.cli, 'uninstall', ok=False)
+        self.assertEqual(extra.read_text(), 'keep')
+        extra.unlink()
+        (self.base/'NOTICE').unlink()
+        self.call(self.cli, 'uninstall', ok=False)
+        (self.base/'NOTICE').symlink_to(self.saved)
+        self.call(self.cli, 'uninstall', ok=False)
+        self.assertIn('provider=alpha\nboot=on', self.call(self.cli, 'status'))
+        self.assertEqual(self.saved.read_text(), 'private-saved')
+
+    def test_interrupted_uninstall(self):
+        self.previous_install()
+        stub = self.put('bin/rm', """#!/bin/sh
+case "$*" in
+    *tswg.removing/NOTICE*) /bin/rm "$R/usr/libexec/tswg.removing/agent"; exit 1 ;;
+esac
+exec /bin/rm "$@"
+""", 0o755)
+        self.call(self.cli, 'uninstall', ok=False)
+        stub.unlink()
+        self.assertFalse(self.base.exists())
+        self.assertTrue(self.cli.is_symlink())
+        self.call(self.script, 'recover')
+        self.call(self.script, 'recover')
+        self.assertFalse(self.cli.is_symlink())
+        self.call(self.script, 'install', '--yes')
+        self.assertEqual(self.saved.read_text(), 'private-saved')
+        self.assertEqual((self.root/'etc/tailscale/tailscaled.state').read_text(), 'private-original')
+
+    def test_inactive_original_checksum(self):
+        self.previous_install()
+        self.call(self.cli, 'enable')
+        self.call(self.cli, 'disable')
+        baseline = (self.base/'.original').read_bytes()
+        self.original.write_text('#!/bin/sh\necho 2.0.0\n')
+        self.call(self.script, 'update', '--yes')
+        self.assertIn('original tailscaled changed', self.call(self.cli, 'enable'))
+        self.assertEqual((self.base/'.original').read_bytes(), baseline)
+        self.call(self.cli, 'disable')
+        self.call(self.cli, 'rollback')
+        self.assertEqual((self.base/'.original').read_bytes(), baseline)
+
+    def test_active_original_checksum(self):
+        self.running()
+        baseline = (self.base/'.original').read_bytes()
+        self.put('covered', '#!/bin/sh\necho 2.0.0\n', 0o755)
+        log = self.call(self.script, 'update', '--yes')
+        self.assertIn('original tailscaled changed', log)
+        self.assertEqual((self.previous/'.original').read_bytes(), baseline)
+        self.call(self.cli, 'confirm')
+        self.assertEqual((self.base/'.original').read_bytes(), baseline)
+        self.put('enabled', '0')
+        self.call(self.service, 'stop')
+        self.assertIn('original tailscaled changed', self.call(self.cli, 'disable'))
+
     def test_boot_fallback_warning(self):
         self.call(self.script, 'install', '--yes')
         self.call(self.cli, 'enable')

@@ -11,7 +11,7 @@ check_files() {
 FILES
 }
 @PROVIDER@
-absent() { test ! -e "$1" && test ! -L "$1"; }
+@RECOVERY@
 firewall_status() {
     if ! verify_table 2>/dev/null; then
         echo firewall=unknown
@@ -32,21 +32,8 @@ firewall_status() {
         echo grants=closed
     fi
 }
-verify_previous() {
-    package_tree "$previous"
-    test -s "$base/.rollback" && test ! -L "$base/.rollback" || fail 'No pending update'
-    expected=$(cat "$base/.rollback")
-    actual=$(package_digest "$previous")
-    test "$expected" = "$actual" || fail 'Rollback package changed. Inspect before continuing.'
-}
-discard_previous() {
-    rm "$previous"/.installed "$previous"/NOTICE "$previous"/agent "$previous"/init \
-        "$previous"/tswg "$previous"/tswg.ko "$previous"/tswgd
-    rm -f "$previous"/.original "$previous"/.rollback
-    rmdir "$previous"
-}
 usage() {
-    echo 'Usage: tswg status|enable|disable|update|rollback|confirm|uninstall'
+    echo 'Usage: tswg status|enable|disable|update|rollback|confirm|recover|uninstall'
     cat <<'HELP'
 @USAGE@
 HELP
@@ -59,6 +46,7 @@ test "$#" = 1 || fail 'Expected a single command'
 if test "$1" = update; then
     check_board
     installed_tree
+    absent "$removing" || fail 'Run tswg recover first'
     if ! absent "$previous" || ! absent "$base/.rollback"; then fail 'Run tswg confirm or rollback first'; fi
     tmp=$(mktemp -d /tmp/tswg-update.XXXXXX)
     trap 'rm -rf "$tmp"' EXIT
@@ -70,6 +58,7 @@ fi
 exec 9>/var/run/tswg-admin.lock
 flock -w 3 9 || fail 'Transition in progress'
 case "$1" in
+    recover) recover_package ;;
     status)
         echo package=@TAG@
         echo profile=@NAME@
@@ -78,7 +67,8 @@ case "$1" in
             echo boot=on
             if ! ours; then echo warning=boot_provider_mismatch; fi
         else echo boot=off; fi
-        if test -s "$base/.rollback" && test -d "$previous"; then
+        if ! absent "$removing"; then echo rollback=incomplete
+        elif test -s "$base/.rollback" && test -d "$previous"; then
             echo rollback=pending
         elif ! absent "$previous" || ! absent "$base/.rollback"; then
             echo rollback=incomplete
@@ -109,19 +99,22 @@ case "$1" in
         verify_previous
         ours && test -L "$boot" || fail 'Enable the update and check connectivity first'
         (check_files)
-        discard_previous
+        retire "$previous"
         rm "$base/.rollback"
         echo 'Previous package removed' ;;
     rollback)
+        absent "$removing" || fail 'Run tswg recover first'
         check_board
         update_ready
         verify_previous
         "$base/agent" --tswg-exchange || fail 'Cannot exchange packages'
         sync
-        discard_previous
+        retire "$previous"
         echo 'Previous package restored. Run tswg enable with Tailscale off.' ;;
     disable|uninstall)
         if test "$1" = uninstall; then
+            absent "$removing" || fail 'Run tswg recover first'
+            installed_tree
             if ! absent "$previous" || ! absent "$base/.rollback"; then
                 fail 'Resolve the pending update first'
             fi
@@ -133,13 +126,8 @@ case "$1" in
         detach
         if test -L "$boot"; then rm "$boot"; fi
         if test "$1" = uninstall; then
-            test "$(readlink /usr/sbin/tswg)" = "$base/tswg"
-            test "$(readlink /etc/init.d/tswg)" = "$base/init"
-            test -f "$base/.installed"
-            rm /etc/init.d/tswg /usr/sbin/tswg
-            rm "$base/NOTICE" "$base/agent" "$base/tswgd" "$base/tswg.ko" "$base/init" "$base/tswg" "$base/.installed"
-            rm -f "$base/.original" "$base/.original.tmp"
-            rmdir "$base"
+            retire "$base"
+            remove_links
             if test ! -L /etc/tswg && test "$(ls -A /etc/tswg)" = @MARKER@; then
                 rm /etc/tswg/@MARKER@
                 rmdir /etc/tswg

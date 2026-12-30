@@ -25,7 +25,7 @@ else
     hash=$(shasum -a 256 "$tmp/base")
 fi
 test "${hash%% *}" = "$BASE_SHA256"
-short="$version-tswg.alpha6"
+short="$version-tswg.alpha7"
 long="$short-t$(printf '%.11s' "$revision")"
 compile " -X tailscale.com/version.shortStamp=$short -X tailscale.com/version.longStamp=$long -X tailscale.com/version.gitCommitStamp=$revision" "$out/tswgd"
 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$out/agent" \

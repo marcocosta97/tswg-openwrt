@@ -34,7 +34,7 @@ detect() {
 # keys so awk cannot round long digit strings to floating point numbers.
 upgrade_version() {
     installed=$(sed -n 's/^[[:space:]]*echo package=//p' "$base/tswg")
-    new=v0.1.0-alpha.6
+    new=v0.1.0-alpha.7
     order=$(printf '%s\n%s\n' "$installed" "$new" | LC_ALL=C awk -F '[.-]' '
         function number(n) { return n ~ /^(0|[1-9][0-9]*)$/ && length(n) <= 9 }
         {
@@ -54,11 +54,12 @@ upgrade_version() {
 }
 usage() {
     cat <<'HELP'
-Usage: sh install.sh [install|update|check|verify] [--yes] [FILE|-]
+Usage: sh install.sh [install|update|recover|check|verify] [--yes] [FILE|-]
        sh install.sh verify --target MODEL/BUILD [FILE|-]
 With no command, install or upgrade as needed. Use install for a new installation only.
 Update keeps one local rollback copy. An active tunnel will briefly stop.
 Confirm on /dev/tty or explicitly pass --yes.
+Recover repairs interrupted cleanup without changing logins or selecting a provider.
 Check verifies the package and runs router preflight without installation.
 Verify checks the release SHA-256 only, even off-router. It never executes the file.
 Examples:
@@ -84,7 +85,7 @@ select_package() {
         asset=$file
         digest=$sum
     done <<'TARGETS'
-gl-mg1300/1087 mango-1087-alpha6.run 16697a519d802b24b9ddadbab654c7745c5c2b4614fe4b4d6946e957aa5284be glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
+gl-mg1300/1087 mango-1087-alpha7.run 0145a54f7f1cdc2e37782f66660669f8b35a252df2ac3ae8e5dc8ba5eb448293 glinet,gl-mg1300 4.11.2 release1 1087 5.10.176 5.10.176-1-0098f055f625808a4da8751910d9991b mipsel_24kc
 TARGETS
     case "$count" in
         1) ;;
@@ -97,7 +98,7 @@ main() {
     action=auto input='' target='' yes=''
     case "${1:-}" in
         -h|--help|help) usage; exit 0 ;;
-        check|install|update|verify) action=$1; shift ;;
+        check|install|update|recover|verify) action=$1; shift ;;
     esac
     while test "$#" -gt 0; do
         case "$1" in
@@ -113,9 +114,9 @@ main() {
     case "$action" in
         auto|update)
             base=/usr/libexec/tswg
-            for item in "$base.previous" "$base/.rollback"; do
+            for item in "$base.previous" "$base/.rollback" "$base.removing"; do
                 if test -e "$item" || test -L "$item"; then
-                    fail 'Inspect tswg status. Resolve the pending update with tswg confirm or tswg rollback.'
+                    fail 'Inspect tswg status. Use tswg confirm or tswg rollback for a pending update. For interrupted cleanup run sh install.sh recover.'
                 fi
             done
             if test -d "$base" && test ! -L "$base"; then
@@ -152,7 +153,7 @@ main() {
     fi
     if test "$action" = verify; then select_package; fi
     if test -z "$input"; then
-        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.6/$asset
+        url=https://github.com/marcocosta97/tswg-openwrt/releases/download/v0.1.0-alpha.7/$asset
         printf '\nDownloading %s\n' "$asset"
         meter=-s
         if test -t 2; then meter=--progress-bar; fi

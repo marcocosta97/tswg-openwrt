@@ -13,7 +13,7 @@ import tarfile
 from profiles import KEYS, ROOT, load_target, validate
 
 HERE = ROOT / 'package'
-TAG = 'v0.1.0-alpha.6'
+TAG = 'v0.1.0-alpha.7'
 
 
 def kernel_deps(t):
@@ -89,7 +89,8 @@ def render(target, name, **fields):
     text = (HERE / name).read_text()
     for key, part in [('CHECK', 'check.sh'), ('DETECT', 'detect.sh'),
                       ('VERSIONS', 'version.sh'), ('SUMMARY', 'summary.sh'),
-                      ('PROVIDER', 'provider.sh'), ('ACTIVE', 'active.sh'), ('USAGE', 'usage.txt')]:
+                      ('PROVIDER', 'provider.sh'), ('ACTIVE', 'active.sh'),
+                      ('RECOVERY', 'recovery.sh'), ('USAGE', 'usage.txt')]:
         if '@' + key + '@' in text:
             text = text.replace('@' + key + '@', (HERE / part).read_text().rstrip())
     if target:
@@ -131,7 +132,7 @@ def build(target, module, daemon, agent, out):
     archives = {p.name: p.read_bytes() for p in (kmod, user, agent_pkg)}
     script = render(target, 'install.sh', kmod=kmod.name, user=user.name, kmod_size=kmod.stat().st_size,
                     agent_pkg=agent_pkg.name, user_size=user.stat().st_size,
-                    archives=manifest(archives), payload=manifest(files))
+                    archives=manifest(archives), payload=manifest(dict(sorted(files.items()))))
     offset = str(len(script.encode()) + 1).ljust(len('@OFFSET@'))
     header = script.replace('@OFFSET@', offset).encode()
     assert len(header) + 1 == int(offset) and header.endswith(b'exit 0\n')

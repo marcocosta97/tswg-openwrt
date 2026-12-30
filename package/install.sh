@@ -7,13 +7,20 @@ umask 077
 @VERSIONS@
 @PROVIDER@
 @ACTIVE@
+@RECOVERY@
 @SUMMARY@
 action=${1-check}
 case "$action" in
     -h|--help|help)
-        echo "Usage: sh $0 check | install [--yes] | update [--yes]"
+        echo "Usage: sh $0 recover | check | install [--yes] | update [--yes]"
         echo "Example: sh $0 check  (router checks and internal package digests only)"
         echo "Example: sh $0 install  (install inactive, --yes skips only confirmation)"
+        exit 0 ;;
+    recover)
+        test "$#" = 1 || exit 2
+        exec 9>/var/run/tswg-admin.lock
+        flock -w 3 9 || fail 'Transition in progress'
+        recover_package
         exit 0 ;;
     check) test "$#" -le 1 || exit 2 ;;
     install|update) test "$#" = 1 || { test "$#" = 2 && test "$2" = --yes; } || exit 2 ;;
@@ -37,6 +44,7 @@ preflight() {
     fi
     test "$(cat /proc/sys/kernel/tainted)" = 0 || fail 'Kernel tainted. Reboot into stock firmware first.'
     test ! -e "$previous" && test ! -L "$previous" || fail 'Resolve the pending update first'
+    absent "$removing" || fail 'Complete the interrupted removal with sh install.sh recover'
     space=@FLASH_KIB@
     set -- "$base" /usr/sbin/tswg /etc/init.d/tswg "$boot" /sys/module/tswg
     if test "$action" = update; then
@@ -181,6 +189,10 @@ if test "$action" = update; then
     candidate="$stage/usr/libexec/tswg"
     package_digest "$base" >"$candidate/.rollback"
     if test -n "$active"; then test "$(cat "$tmp/old")" = "$(cat "$candidate/.rollback")" || fail 'Original files changed'; fi
+    if test -f "$base/.original"; then cp "$base/.original" "$candidate/.original"; fi
+    cat >"$candidate/.installed" <<'CANDIDATE'
+@PAYLOAD@
+CANDIDATE
     mv "$candidate" "$previous"
     sync
     if ! "$previous/agent" --tswg-exchange; then
@@ -191,7 +203,7 @@ if test "$action" = update; then
     sync
     if test -n "$active"; then
         progress 'Restarting Tailscale and checking the tunnel...'
-        (attach enable)
+        (attach boot)
         wait_service updated
         recover=
         progress 'Tunnel restored. Check connectivity from the LAN before running tswg confirm.'

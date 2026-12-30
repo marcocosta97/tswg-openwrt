@@ -55,7 +55,9 @@ disabled() {
     idle
 }
 
+absent() { test ! -e "$1" && test ! -L "$1"; }
 previous=$base.previous
+removing=$base.removing
 # Only exchange complete, local packages. No account files belong in either tree.
 package_tree() {
     test -d "$1" && test ! -L "$1" || fail 'Expected a local tswg directory'
@@ -66,12 +68,17 @@ package_tree() {
     # fields without executing the previous script under the admin lock.
     test "$(sed -n 's/^[[:space:]]*echo profile=//p' "$1/tswg")" = '@NAME@' ||
         fail 'Incompatible package profile'
+    package_entries "$1"
+    if test "$1" = "$previous" && test "${2:-}" != candidate; then
+        absent "$1/.rollback" || fail 'Unexpected rollback marker'
+    fi
+}
+package_entries() {
     for path in "$1"/* "$1"/.[!.]* "$1"/..?*; do
         if test ! -e "$path" && test ! -L "$path"; then continue; fi
         case "${path##*/}" in
-            .installed|NOTICE|agent|init|tswg|tswg.ko|tswgd) ;;
-            .original) test -f "$path" && test ! -L "$path" || fail 'Invalid original provider record' ;;
-            .rollback) test "$1" = "$base" || fail 'Unexpected rollback marker' ;;
+            .installed|NOTICE|agent|init|tswg|tswg.ko|tswgd|.original|.rollback)
+                test -f "$path" && test ! -L "$path" || fail 'Invalid package entry' ;;
             *) fail 'Unexpected file in tswg directory' ;;
         esac
     done

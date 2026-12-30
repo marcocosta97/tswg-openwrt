@@ -12,7 +12,8 @@ record_original() {
 verify_original() {
     if test -f "$base/.original"; then
         if ! head -n 1 "$base/.original" | sha256sum -c - >/dev/null 2>&1; then
-            echo 'Warning: original tailscaled changed since activation. Check the update before restarting. File left untouched.' >&2
+            warning='Warning: original tailscaled changed since activation. Check the update before restarting. File left untouched.'
+            if test -n "${recover:-}"; then progress "$warning"; else echo "$warning" >&2; fi
         else
             echo 'Original tailscaled SHA-256 verified'
         fi
@@ -85,7 +86,11 @@ attach() {
     idle
     if table_present; then fail 'Stale firewall table'; fi
     # Preserve the pre-enable baseline across boots and avoid hashing flash twice.
-    if test "$1" = enable || test ! -s "$base/.original"; then record_original; fi
+    if test ! -s "$base/.original"; then
+        record_original
+    elif test "$1" = enable; then
+        if absent "$base/.rollback"; then record_original; else verify_original; fi
+    fi
     trap 'if ! mounted; then release; fi' EXIT
     release_modules="@RELEASE_MODULES@"
     for pair in @CRYPTO_MODULES@; do
