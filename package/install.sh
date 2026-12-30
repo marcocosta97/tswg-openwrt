@@ -99,7 +99,7 @@ cleanup() {
         if test "$result" = 0; then
             progress 'Update failed. Previous service restarted. Check tswg status.'
         else
-            if test "$(uci -q get tailscale.settings.enabled)" = 0; then
+            if ours && test "$(uci -q get tailscale.settings.enabled)" = 0; then
                 uci revert tailscale.settings.enabled
             fi
             progress 'Automatic recovery failed. Inspect tswg status before continuing.'

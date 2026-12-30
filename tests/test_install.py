@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import build
 
 TOOLS = {
+    'logger': 'echo "$*" >> "$R/boot-log"',
     'uname': 'echo 5.10.176',
     'df': 'echo "disk 100000 0 99999"',
     'uci': '''case "$1" in
@@ -28,7 +29,7 @@ TOOLS = {
     revert) test "$2" = tailscale.settings.enabled; echo 1 > "$R/enabled"; exit 0 ;;
 esac
 case "$3" in
-    network.lan.ipaddr) echo 192.168.9.1 ;;
+    network.lan.ipaddr) cat "$R/address" 2>/dev/null || echo 192.168.9.1 ;;
     network.lan.netmask) echo 255.255.255.0 ;;
     tailscale.settings) echo settings ;;
     tailscale.settings.killswitch) cat "$R/native" ;;
@@ -43,7 +44,10 @@ esac''',
     'ip': '''case "$*" in
     "-4 route show table 52") echo "default dev tailscale0" ;;
     "-4 rule show pref 5280") test ! -f "$R/block" || echo '5280: from all iif br-lan blackhole' ;;
-    "-4 rule show pref 5100") test ! -f "$R/rule" || cat "$R/rule" ;;
+    "-4 rule show pref 5100") test ! -f "$R/rule-error" || exit 1
+        if test -f "$R/rule"; then
+            awk '$1=="pref" {print $2":", $5,$6,$7,$8,$3,$4,$9,$10,$11,$12; next} {print}' "$R/rule"
+        fi ;;
     "-4 rule add "*) test ! -f "$R/rule"; shift 3; echo "$*" > "$R/rule" ;;
     "-4 rule del "*) shift 3; test "$(cat "$R/rule")" = "$*"; rm "$R/rule" ;;
     *) test -e "$R/sys/class/net/tailscale0" && echo tswg ;;
@@ -498,6 +502,52 @@ exec /bin/rm "$@"
         self.assertEqual((self.base / '.original').read_bytes(), baseline)
         self.assertIn('changed', self.call(self.cli, 'disable'))
         self.assertFalse(rule.exists())
+
+    def test_lan_rule_replaced(self):
+        self.call(self.pkg, 'install', '--yes')
+        self.call(self.cli, 'enable')
+        rule = self.root/'rule'
+        self.put('address', '192.168.9.2')
+        self.assertIn('lan=stale', self.call(self.cli, 'status'))
+        self.call(self.cli, 'disable')
+        self.assertFalse(rule.exists())
+        self.call(self.cli, 'enable')
+        rule.unlink()
+        self.assertIn('lan=missing', self.call(self.cli, 'status'))
+        other = '5100: from 192.168.9.2 to 192.168.9.0/24 iif lo lookup main suppress_prefixlength 1'
+        rule.write_text(other)
+        self.assertIn('lan=foreign', self.call(self.cli, 'status'))
+        error = self.put('rule-error')
+        self.assertIn('lan=unknown', self.call(self.cli, 'status'))
+        self.call(self.cli, 'disable', ok=False)
+        self.assertIn('boot=off', self.call(self.cli, 'status'))
+        error.unlink()
+        self.assertIn('left untouched', self.call(self.cli, 'disable'))
+        self.call(self.cli, 'disable')
+        self.assertEqual(rule.read_text(), other)
+
+    def test_boot_prevents_original_start(self):
+        self.call(self.pkg, 'install', '--yes')
+        self.call(self.cli, 'enable')
+        self.call(self.cli, 'detach')
+        self.put('enabled', '1')
+        start = '. "$R/etc/init.d/tswg"; start'
+        for name in ('usr/bin/gl_tailscale', 'sys/module/tswg', 'rule'):
+            with self.subTest(failure=name):
+                blocker = self.put(name, 'incompatible')
+                self.call('-c', start, ok=False)
+                # Simulate the subsequent S80 enabled check.
+                self.call('-c', 'if [ "$(uci -q get tailscale.settings.enabled)" = 1 ]; then "$R/etc/init.d/tailscale" start; fi')
+                self.assertFalse((self.root/'actions').exists())
+                self.assertIn('paused', (self.root/'boot-log').read_text())
+                self.assertIn('warning=boot_provider_mismatch', self.call(self.cli, 'status'))
+                blocker.unlink()
+                if name.startswith('usr/'):
+                    self.put(name)
+                self.put('enabled', '1')
+        self.call('-c', start)
+        self.assertEqual((self.root/'enabled').read_text(), '1')
+        self.assertIn('provider=alpha', self.call(self.cli, 'status'))
 
     def test_summary(self):
         self.assertIn('Original: Unknown', self.call(self.pkg, 'check'))

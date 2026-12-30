@@ -74,7 +74,8 @@ case "$1" in
             echo rollback=incomplete
         fi
         if test -f "$lan_file"; then
-            if ip -4 rule show pref 5100 | grep -q 'iif lo'; then echo lan=protected; else echo lan=missing; fi
+            lan=$(lan_status) || lan=unknown
+            echo "lan=$lan"
         fi
         if ip -d link show tailscale0 2>/dev/null | grep -qw tswg; then
             echo path=kernel
@@ -123,8 +124,7 @@ case "$1" in
         if ! absent "$boot"; then
             test "$(readlink "$boot")" = ../init.d/tswg
         fi
-        detach
-        if test -L "$boot"; then rm "$boot"; fi
+        detach disable
         if test "$1" = uninstall; then
             retire "$base"
             remove_links

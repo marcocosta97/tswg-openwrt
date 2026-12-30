@@ -25,13 +25,31 @@ lan_file=/var/run/tswg.lan
 lan_rule() {
     ip -4 rule "$1" pref 5100 iif lo from "$2" to "$3" lookup main suppress_prefixlength 0
 }
-protect_lan() {
-    address=$(uci -q get network.lan.ipaddr)
-    mask=$(uci -q get network.lan.netmask)
+lan_config() {
+    address=$(uci -q get network.lan.ipaddr) || return 1
+    mask=$(uci -q get network.lan.netmask) || return 1
     prefix=$(ipcalc.sh "$address" "$mask" | awk -F= '
         /^NETWORK=/ {net=$2} /^PREFIX=/ {bits=$2}
         END {if (net && bits>0 && bits<=32) print net "/" bits}')
-    test -n "$prefix" || fail 'Cannot identify the LAN subnet'
+    test -n "$prefix"
+}
+lan_status() {
+    read -r saved_address saved_prefix <"$lan_file" || return 1
+    rules=$(ip -4 rule show pref 5100) || return 1
+    if test -z "$rules"; then
+        echo missing
+    elif printf '%s\n' "$rules" | awk -v src="$saved_address" -v dst="$saved_prefix" '
+        {$1=$1}
+        $0=="5100: from " src " to " dst " iif lo lookup main suppress_prefixlength 0" {found=1}
+        END {exit !found}'; then
+        lan_config || return 1
+        if test "$address $prefix" = "$saved_address $saved_prefix"; then echo protected; else echo stale; fi
+    else
+        echo foreign
+    fi
+}
+protect_lan() {
+    lan_config || fail 'Cannot identify the LAN subnet'
     existing=$(ip -4 rule show pref 5100)
     test -z "$existing" || fail 'Routing priority 5100 is in use'
     printf '%s %s\n' "$address" "$prefix" >"$lan_file.tmp"
@@ -40,10 +58,13 @@ protect_lan() {
 }
 release() {
     if test -f "$lan_file"; then
-        read -r address prefix <"$lan_file"
-        if test -n "$(ip -4 rule show pref 5100)"; then
-            lan_rule del "$address" "$prefix" || return 1
-        fi
+        state=$(lan_status) || fail 'Cannot verify LAN rule'
+        case "$state" in
+            protected|stale)
+                read -r address prefix <"$lan_file"
+                lan_rule del "$address" "$prefix" || return 1 ;;
+            foreign) echo 'Unrelated rule at priority 5100 left untouched' >&2 ;;
+        esac
         rm "$lan_file"
     fi
     for module in tswg @RELEASE_MODULES@; do
@@ -115,6 +136,7 @@ detach() {
     if mounted; then ours || fail 'Refusing to detach a foreign mount'; fi
     clear_firewall
     if mounted; then umount "$daemon"; fi
+    if test "${1:-}" = disable && test -L "$boot"; then rm "$boot"; fi
     verify_original
     release
 }
