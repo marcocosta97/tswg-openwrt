@@ -12,6 +12,7 @@ FILES
 }
 @PROVIDER@
 @RECOVERY@
+@HEALTH@
 firewall_status() {
     if ! verify_table 2>/dev/null; then
         echo firewall=unknown
@@ -98,8 +99,13 @@ case "$1" in
         if absent "$boot"; then ln -s ../init.d/tswg "$boot" || { detach; exit 1; }; fi ;;
     confirm)
         verify_previous
-        ours && test -L "$boot" || fail 'Enable the update and check connectivity first'
+        check_board
+        installed_tree
+        ours && test "$(readlink "$boot")" = ../init.d/tswg &&
+            test "$(uci -q get tailscale.settings.enabled)" = 1 || fail 'Start Tailscale and check connectivity first'
         (check_files)
+        ids=$(identity) || fail 'Check Tailscale login before confirming'
+        healthy confirm || fail 'Tunnel not verified. Check tswg status, try traffic from the LAN and retry.'
         retire "$previous"
         rm "$base/.rollback"
         echo 'Previous package removed' ;;

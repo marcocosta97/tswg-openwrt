@@ -90,7 +90,7 @@ def render(target, name, **fields):
     for key, part in [('CHECK', 'check.sh'), ('DETECT', 'detect.sh'),
                       ('VERSIONS', 'version.sh'), ('SUMMARY', 'summary.sh'),
                       ('PROVIDER', 'provider.sh'), ('ACTIVE', 'active.sh'),
-                      ('RECOVERY', 'recovery.sh'), ('USAGE', 'usage.txt')]:
+                      ('RECOVERY', 'recovery.sh'), ('HEALTH', 'health.sh'), ('USAGE', 'usage.txt')]:
         if '@' + key + '@' in text:
             text = text.replace('@' + key + '@', (HERE / part).read_text().rstrip())
     if target:

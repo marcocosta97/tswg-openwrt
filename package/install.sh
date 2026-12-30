@@ -8,6 +8,7 @@ umask 077
 @PROVIDER@
 @ACTIVE@
 @RECOVERY@
+@HEALTH@
 @SUMMARY@
 action=${1-check}
 case "$action" in

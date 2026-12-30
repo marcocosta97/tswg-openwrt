@@ -15,15 +15,6 @@ active_ready() {
     active=1
 }
 
-# Never print identifiers. An exit is optional, but must stay the same if set.
-identity() {
-    # jsonfilter returns 1 when the optional exit field is absent.
-    timeout 6 /usr/sbin/tailscale status --json |
-        jsonfilter -e '@.BackendState' -e '@.Self.ID' -e '@.ExitNodeStatus.ID' |
-        awk 'NR == 1 {running=($0=="Running"); next}
-             NF == 1 {print; ids++}
-             END {exit !(running && ids==NR-1 && (ids==1 || ids==2))}'
-}
 stop_service() {
     uci set tailscale.settings.enabled=0
     timeout 35 /etc/init.d/tailscale stop 8>&- 9>&- || :
@@ -64,27 +55,6 @@ NEW
     else
         (cd "$base" && sha256sum -c "$tmp/old" >/dev/null)
     fi
-}
-healthy() {
-    ours && ip -d link show tailscale0 | grep -qw tswg && verify_table || return 1
-    case "$kind" in live|control) ;; *) return 1 ;; esac
-    now=$(identity) && test "$now" = "$ids" || return 1
-    # Alpha 4 has no agent diagnostics. A restored package must still match
-    # the original identity, kernel interface and firewall.
-    if test "$1" = restored; then return 0; fi
-    state=$(timeout 4 "$base/agent" --tswg-status) || return 1
-    case "$(printf '%s\n' "$ids" | awk 'END {print NR}')" in
-        1) echo "$state" | grep -qx policy=no_exit_selected || return 1 ;;
-        2) if echo "$state" | grep -qx policy=verified; then
-               echo "$table" | grep -q 'elements = .*"tailscale0"' || return 1
-           else
-               echo "$state" | grep -qx policy=shields_up || return 1
-           fi
-           echo "$state" | grep -qx exit_node=online &&
-           echo "$state" | grep -Eqx 'last_handshake=[0-9]+s' &&
-           ip -4 route show table 52 | grep -q '^default dev tailscale0' || return 1 ;;
-        *) return 1 ;;
-    esac
 }
 wait_service() {
     start_service

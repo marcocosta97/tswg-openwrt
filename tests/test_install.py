@@ -42,7 +42,7 @@ case "$3" in
 esac''',
     'ipcalc.sh': 'echo NETWORK=192.168.9.0; echo PREFIX=24',
     'ip': '''case "$*" in
-    "-4 route show table 52") echo "default dev tailscale0" ;;
+    "-4 route show table 52") test -f "$R/no-route" || echo "default dev tailscale0" ;;
     "-4 rule show pref 5280") test ! -f "$R/block" || echo '5280: from all iif br-lan blackhole' ;;
     "-4 rule show pref 5100") test ! -f "$R/rule-error" || exit 1
         if test -f "$R/rule"; then
@@ -87,7 +87,11 @@ case "$1" in
     status) cat "$R/identity"; exit 0 ;;
     --tswg-status)
         if test -e "$R/no-exit"; then echo policy=no_exit_selected
-        else echo exit_node=online; echo last_handshake=3s; echo policy=verified; fi
+        else
+            echo exit_node=online
+            if test -f "$R/age"; then cat "$R/age"; else echo last_handshake=3s; fi
+            echo policy=verified
+        fi
         exit 0 ;;
 esac
 test "$1" = --tswg-exchange
@@ -221,6 +225,53 @@ class RouterTest(unittest.TestCase):
         self.running()
         self.call(self.script, 'update', '--yes')
         self.assertIn('policy=no_exit_selected', self.call(self.cli, 'status'))
+        self.put('no-route')
+        self.call(self.cli, 'confirm')
+
+    def test_confirm_health(self):
+        self.running()
+        self.call(self.script, 'update', '--yes')
+        for age in ('unknown', '86400s', '181s', 'invalid'):
+            marker = self.put('age', f'last_handshake={age}\n')
+            self.assertIn('Tunnel not verified', self.call(self.cli, 'confirm', ok=False))
+            marker.unlink()
+        route = self.put('no-route')
+        self.call(self.cli, 'confirm', ok=False)
+        route.unlink()
+        table = self.root/'table'
+        saved = table.read_bytes()
+        table.unlink()
+        self.assertIn('firewall=unknown', self.call(self.cli, 'status'))
+        self.call(self.cli, 'confirm', ok=False)
+        table.write_bytes(b'firewall\n')
+        self.assertIn('grants=closed', self.call(self.cli, 'status'))
+        self.call(self.cli, 'confirm', ok=False)
+        table.write_bytes(saved)
+        self.assertTrue(self.previous.exists())
+        self.put('age', 'last_handshake=180s\n')
+        self.call(self.cli, 'confirm')
+
+    def test_restored_exit_health(self):
+        old = self.running()
+        self.put('bin/seq', '#!/bin/sh\necho 1\n', 0o755)
+        age = self.put('age', 'last_handshake=86400s\n')
+        log = self.call(self.script, 'update', '--yes', ok=False)
+        self.assertIn('Previous service restarted', log)
+        self.assertEqual(old, self.cli.read_bytes())
+        age.unlink()
+        self.put('no-route')
+        log = self.call(self.script, 'update', '--yes', ok=False)
+        self.assertIn('Automatic recovery failed', log)
+        self.assertNotIn('Previous service restarted', log)
+        self.assertEqual(old, self.cli.read_bytes())
+
+    def test_tainted_active_kernel(self):
+        self.running()
+        for flags in ('1', '512', '4096', '4097', 'unknown'):
+            self.put('proc/sys/kernel/tainted', flags)
+            self.assertIn('Kernel tainted', self.call(self.script, 'update', '--yes', ok=False))
+        self.assertFalse(self.previous.exists())
+        self.assertEqual((self.root/'actions').read_text(), 'start\n')
 
     def test_restore_active(self):
         old = self.running()
@@ -298,7 +349,12 @@ class RouterTest(unittest.TestCase):
         self.call(self.script, 'update', '--yes')
         self.assertIn('pending update', self.call(self.script, ok=False))
         self.call(self.cli, 'enable')
+        self.call(self.cli, 'confirm', ok=False)
+        self.put('enabled', '1')
+        self.call(self.service, 'start')
         self.call(self.cli, 'confirm')
+        self.put('enabled', '0')
+        self.call(self.service, 'stop')
         self.pkg.unlink()
         self.assertIn('Already up to date', self.call(self.script))
         self.assertIn('Already up to date', self.call(self.cli, 'update'))
@@ -325,7 +381,12 @@ class RouterTest(unittest.TestCase):
         self.previous_install()
         self.call(self.script, 'update', '--yes')
         self.call(self.cli, 'enable')
+        self.call(self.cli, 'confirm', ok=False)
+        self.put('enabled', '1')
+        self.call(self.service, 'start')
         self.call(self.cli, 'confirm')
+        self.put('enabled', '0')
+        self.call(self.service, 'stop')
         self.assertFalse(self.previous.exists())
         self.assertEqual(self.saved.read_text(), 'private-saved')
         self.call(self.cli, 'disable')
